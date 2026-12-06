@@ -97,7 +97,9 @@ def stop(proc) -> None:
 def _parse(answer: str) -> dict:
     """The model is asked for "見出し: ..." and "要約: ..." lines, but LFM2 often drops the labels or
     writes the heading as Markdown ("### ..."). Then the first line is the heading, the second the summary."""
-    answer = re.sub(r"[#*]+", "", answer)
+    # Only Markdown around the text goes: "C#" or "#1" inside a heading stay as they are.
+    answer = re.sub(r"^\s*#{1,6}(?!\d)\s*", "", answer, flags=re.MULTILINE)
+    answer = re.sub(r"\*\*|__", "", answer)
     found = dict(re.findall(r"^\s*(見出し|要約)\s*[:：]\s*(.+?)\s*$", answer, flags=re.MULTILINE))
     lines = [ln.strip() for ln in answer.splitlines() if ln.strip()]
     title = found.get("見出し") or (lines[0] if lines else "")

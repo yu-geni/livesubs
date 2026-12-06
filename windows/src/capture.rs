@@ -1357,7 +1357,9 @@ fn processes() -> Vec<(u32, String)> {
                     .position(|&c| c == 0)
                     .unwrap_or(e.szExeFile.len());
                 let mut name = String::from_utf16_lossy(&e.szExeFile[..n]);
-                if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+                // compared as bytes: slicing the string 4 bytes from the end panics inside a
+                // multi-byte character, and a process name need not end in ".exe"
+                if name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
                     name.truncate(name.len() - 4);
                 }
                 out.push((e.th32ProcessID, name));

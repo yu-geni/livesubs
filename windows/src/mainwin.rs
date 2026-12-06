@@ -168,6 +168,7 @@ fn inside(r: &D2D_RECT_F, x: f32, y: f32) -> bool { x >= r.left && x < r.right &
 
 pub unsafe fn surface(w: i32, h: i32) -> Result<(HDC, HBITMAP, *mut c_void)> {
     let memdc = CreateCompatibleDC(None);
+    if memdc.is_invalid() { return Err(windows::core::Error::from_win32()); } // out of GDI objects
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
     let mut bits: *mut c_void = std::ptr::null_mut();
@@ -551,12 +552,7 @@ impl MainWin {
     /// Draws the window again and says which part of it changed, for WM_PAINT to copy. While
     /// subtitles stream in and nothing else moves, that is the transcript alone, and the status
     /// block when its texts have changed with the sentence.
-    pub unsafe fn compose(&mut self, model: &Model, s: &Settings, st: &Status) -> Result<Dirty> {
-        let head = self.build(model, s, st)?;
-        let full = self.full;
-        self.full = false;
-        self.rt.BeginDraw();
-        if !full { self.rt.PushAxisAlignedClip(&rc(0.0, 0.0, self.r_trans.right + 1.0, self.h as f32), D2D1_ANTIALIAS_MODE_ALIASED); }
+    unsafe fn draw_body(&mut self, model: &Model, s: &Settings, st: &Status, full: bool) -> Result<()> {
         self.fill(rc(0.0, 0.0, self.r_trans.right, self.h as f32), BG);
         self.draw_transcript(model, s)?;
         if full {
@@ -568,7 +564,24 @@ impl MainWin {
         }
         // the 1 px divider, over the sidebar's left edge
         self.fill(rc(self.r_trans.right, 0.0, self.r_trans.right + 1.0, self.h as f32), LINE);
+        Ok(())
+    }
+
+    pub unsafe fn compose(&mut self, model: &Model, s: &Settings, st: &Status) -> Result<Dirty> {
+        let head = self.build(model, s, st)?;
+        let full = self.full;
+        self.full = false;
+        self.rt.BeginDraw();
+        if !full { self.rt.PushAxisAlignedClip(&rc(0.0, 0.0, self.r_trans.right + 1.0, self.h as f32), D2D1_ANTIALIAS_MODE_ALIASED); }
+        // The clip and the draw are closed even when a step fails: a render target left inside
+        // a draw refuses every frame after it. The next frame is then drawn whole.
+        let drawn = self.draw_body(model, s, st, full);
         if !full { self.rt.PopAxisAlignedClip(); }
+        if drawn.is_err() {
+            self.full = true;
+            let _ = self.rt.EndDraw(None, None);
+            return Err(drawn.unwrap_err());
+        }
         // only the status texts changed: the block alone is drawn again, as the meter is.
         // From one pixel in: the divider drawn just above runs down the sidebar's left edge,
         // which is the block's own left edge, and filling over it would take it away beside
@@ -580,7 +593,10 @@ impl MainWin {
             self.draw_head(st);
             self.rt.PopAxisAlignedClip();
         }
-        self.rt.EndDraw(None, None)?;
+        if let Err(e) = self.rt.EndDraw(None, None) {
+            self.full = true;
+            return Err(e);
+        }
         let box_of = |r: D2D_RECT_F| RECT { left: r.left as i32, top: r.top as i32, right: r.right.ceil() as i32, bottom: r.bottom.ceil() as i32 };
         Ok(if full { Dirty { rect: RECT { left: 0, top: 0, right: self.w, bottom: self.h }, head: None } }
            else {

@@ -11,6 +11,7 @@ it can also be run by hand:  uv run asrcache.py distil-large-v3.5
 
 from __future__ import annotations
 
+import fcntl
 import os
 import shutil
 import struct
@@ -66,8 +67,29 @@ def convert(src: Path, dst: Path) -> None:
     The same rule and arithmetic as CTranslate2's own converter (specs/model_spec.py). The two
     convolution kernels are left as floats: the GPU runs those in floats anyway.
     """
-    tmp = dst.with_name(dst.name + ".tmp")
-    shutil.rmtree(tmp, ignore_errors=True)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    # Two engines started close together can each start a conversion: only one does the work.
+    lock = open(dst.with_name(dst.name + ".lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return
+    tmp = dst.with_name(f"{dst.name}.tmp{os.getpid()}")
+    try:
+        _convert(src, dst, tmp)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)  # do not leave a half-written copy of ~0.8 GB
+        raise
+    finally:
+        lock.close()
+
+
+def _convert(src: Path, dst: Path, tmp: Path) -> None:
+    if (dst / "model.bin").is_file() and (dst / "complete").is_file():
+        return  # another process finished it while this one waited to start
+    for stale in dst.parent.glob(dst.name + ".tmp*"):
+        shutil.rmtree(stale, ignore_errors=True)  # left by a conversion that was killed
     tmp.mkdir(parents=True)
     with open(src / "model.bin", "rb") as f, open(tmp / "model.bin", "wb") as out:
         version, = struct.unpack("I", f.read(4))
@@ -103,7 +125,7 @@ def convert(src: Path, dst: Path) -> None:
                 if quantized(name):
                     w = np.frombuffer(raw, dtype=np.float16 if dtype == FLOAT16 else np.float32).astype(np.float32).reshape(shape)
                     amax = np.amax(np.absolute(w), axis=1)
-                    amax[amax == 0] = 127.0
+                    amax[amax < 1e-30] = 127.0  # an all-zero (or subnormal) row: 127/amax would be inf, and inf*0 NaN
                     scale = (127.0 / amax).astype(np.float32)
                     value, dtype = np.rint(w * scale[:, None]).astype(np.int8), INT8
                     scales[name + "_scale"] = scale

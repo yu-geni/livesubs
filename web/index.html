@@ -270,6 +270,10 @@ function trimFinals() {
 function onInterim(m) {
   var id = m.id | 0;
   for (var i = 0; i < finals.length; i++) if (finals[i].id === id) return; // already final
+  if (!m.en && !m.ja) { // the engine dropped the half-heard line (music, noise, a repeat)
+    if (interim && interim.id === id) { interim = null; render(); }
+    return;
+  }
   var keepJa = (interim && interim.id === id) ? interim.ja : '';
   var ja = (typeof m.ja === 'string' && m.ja.length) ? m.ja : keepJa;
   interim = { id: id, en: typeof m.en === 'string' ? m.en : '', ja: ja };
