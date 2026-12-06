@@ -84,6 +84,7 @@ fn ring(px: i32) -> Vec<(f32, f32)> {
 
 unsafe fn surface(w: i32, h: i32) -> Result<(HDC, HBITMAP, *mut c_void)> {
     let memdc = CreateCompatibleDC(None);
+    if memdc.is_invalid() { return Err(windows::core::Error::from_win32()); } // out of GDI objects
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
     let mut bits: *mut c_void = std::ptr::null_mut();
@@ -227,11 +228,19 @@ impl View {
     /// Puts the frame together. Newest subtitle at the bottom, older ones above it for as far
     /// as the height goes; the newest is shown even when it alone does not fit.
     pub unsafe fn compose(&mut self, entries: &[Entry], status: &str, hint: &str, look: &Look) -> Result<()> {
+        // EndDraw has to follow BeginDraw even when a step in between fails: a render target
+        // left inside a draw refuses every frame after it, and the window stops updating.
+        self.rt.BeginDraw();
+        let drawn = self.draw(entries, status, hint, look);
+        let ended = self.rt.EndDraw(None, None);
+        drawn.and(ended)
+    }
+
+    unsafe fn draw(&mut self, entries: &[Entry], status: &str, hint: &str, look: &Look) -> Result<()> {
         self.pass += 1;
         let (w, h) = (self.w as f32, self.h as f32);
         let (pad_x, pad_y) = (PAD_X * self.scale, PAD_Y * self.scale);
-        let avail_w = w - 2.0 * pad_x;
-        self.rt.BeginDraw();
+        let avail_w = (w - 2.0 * pad_x).max(1.0); // a window made narrower than its padding
         // The plate: one flat fill, and only the four corners drawn as curves (filling the whole
         // rounded shape costs about as much as everything else in a frame together).
         let plate = ((look.bg_percent as f32 * 2.55).round()).clamp(1.0, 255.0) / 255.0; // never fully clear: it must take the mouse
@@ -322,7 +331,7 @@ impl View {
                 self.rt.DrawLine(D2D_POINT_2F { x: ox + (13.0 - o) * s, y: oy + 15.0 * s }, D2D_POINT_2F { x: ox + 15.0 * s, y: oy + (13.0 - o) * s }, &self.brush, 1.6 * s, None);
             }
         }
-        self.rt.EndDraw(None, None)
+        Ok(())
     }
 
     /// Hands the composed picture to a layered window. `alpha` dims the whole window (255 = as drawn).

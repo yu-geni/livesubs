@@ -70,7 +70,7 @@ PLAMO_STOPS = ("<|plamo:tag|>", "<|plamo:bos|>")
 # the same vocabulary, and with it the translations and the stops come out right.
 PLAMO_KV = {"tokenizer.ggml.model": "plamo2"}
 # The MT model learned from subtitle files: it sometimes opens with a dialogue dash or a speaker tag.
-MT_ARTIFACT = re.compile(r"^(?:[-‐–—]\s*|[（(][^）)]{1,12}[）)]\s*)+")
+MT_ARTIFACT = re.compile(r"^(?:[-‐–—](?![\d０-９])\s*|[（(][^）)]{1,12}[）)]\s*)+")  # not the minus of "-5度"
 MT_LOOP = re.compile(r"(.{1,12}?)\1{3,}")  # one short piece four times or more in a row
 # ...and it likes to wrap a whole line in quotation marks nobody spoke.
 MT_WRAP = re.compile(r"^[「『\"“]([^「」『』\"“”]+)[」』\"”]([。.！？!?]?)$")
@@ -126,9 +126,19 @@ PLAY_EN = re.compile(r"\bplay(?:s|ed|ing|ers?)?\b", re.IGNORECASE)
 PLAY_NOT = re.compile(r"\b(?:songs?|music|musical|piano|guitars?|drums?|violin|instruments?|band|concerts?|sing|sang|singing|"
                       r"melody|album|orchestra|karaoke|chords?|tunes?|playlists?|audio|videos?|clips?|movies?|films?|replay|"
                       r"theat(?:er|re)|stage|actors?|actress)\b", re.IGNORECASE)
-PLAY_JA = [("演奏者", "プレイヤー"), ("演奏", "プレイ"), ("演劇", "プレー"), ("再生", "プレイ")]
+PLAY_JA = [("演奏者", "プレイヤー"), ("演奏", "プレイ"), ("演劇", "プレー")]
+# 再生 is also regeneration ("HP再生", "体力の再生"): only replaced where it does not follow one of those.
+PLAY_REGEN = re.compile(r"(?<!HP)(?<!ＨＰ)(?<!MP)(?<!体力)(?<!体力の)(?<!自動)再生")
 MAP_EN = re.compile(r"\bmaps?\b", re.IGNORECASE)
 MAP_NOT = re.compile(r"\b(?:google|street|road|city|country|countries|world|treasure|subway|metro|train|geography)\b", re.IGNORECASE)
+
+
+def _unloop(m: re.Match) -> str:
+    """One loop cut down to two. A number is left alone: "10000" is not a loop of "0"."""
+    piece = m.group(1)
+    if piece.isdigit() or piece in ",.、。":
+        return m.group(0)
+    return piece * 2
 
 
 def game_words(en: str, ja: str) -> str:
@@ -136,6 +146,8 @@ def game_words(en: str, ja: str) -> str:
     if PLAY_EN.search(en) and not PLAY_NOT.search(en):
         for wrong, right in PLAY_JA:
             ja = ja.replace(wrong, right)
+        if not re.search(r"\b(?:regen\w*|heal\w*|HP|health)\b", en, re.IGNORECASE):
+            ja = PLAY_REGEN.sub("プレイ", ja)
     if MAP_EN.search(en) and not MAP_NOT.search(en):
         ja = ja.replace("地図", "マップ")
     return ja
@@ -371,7 +383,7 @@ class Engine:
                 # default because it also discourages the particles Japanese has to repeat.
                 ja, cut = self._mt(source, 1.15)
                 if cut:
-                    ja = MT_LOOP.sub(r"\1\1", ja)
+                    ja = MT_LOOP.sub(_unloop, ja)
         ja = MT_ARTIFACT.sub("", ja) or ja
         ja = game_words(text, ja)
         wrapped = MT_WRAP.match(ja)
@@ -445,6 +457,9 @@ class Session:
         # asked for loaded a 1.5 GB model onto the GPU for nothing.
         self.topics_on = False
         self._topic_busy = False
+        # Bumped when the stream changes or the outline is turned off: an entry a worker was
+        # still writing for the old state is dropped instead of showing up in the new one.
+        self._topic_gen = 0
         self._topic_proc = None  # the outline worker now running, so it can be ended with the session
         self._topic_buf: list[str] = []  # finalized English not yet covered by an outline entry
         self._topic_seg = 0  # segment id the next entry starts at
@@ -476,6 +491,8 @@ class Session:
         self._vad_open = False  # the last span was still going on at the end of the audio
 
     def feed(self, pcm: bytes) -> None:
+        if len(pcm) % 2:
+            pcm = pcm[:-1]  # half a sample would make the whole pending audio unreadable as 16-bit
         with self._lock:
             self._pending.append(pcm)
             self._t_last = time.monotonic()
@@ -578,6 +595,7 @@ class Session:
             self._clear()
         if reset == "new":
             self._topic_buf = []
+            self._topic_gen += 1
             self.seg_id += 1  # the id of a half-shown interim is never reused for new content
             # An outline entry still being written is about the stream that was left: the
             # client throws it away, and until it is done the worker holds ~2 GB of the GPU.
@@ -662,7 +680,7 @@ class Session:
             self._stats["music_s"] += (n - int(2 * self.cfg.stable_s * SR)) / SR
             self._drop_front(n - int(2 * self.cfg.stable_s * SR))
             words = []
-            self._interim = None  # the audio it was heard in is gone; it must not become a line later
+            self._drop_interim()  # the audio it was heard in is gone; it must not become a line later
         self.prev_words = words
         self._schedule_recheck(words, speaking=not ended)
         if ended and not paused:
@@ -703,7 +721,7 @@ class Session:
                 self._vad_open = False
         if self._vad_start is None:
             return None
-        return self._vad_start, self._vad_end
+        return self._vad_start, max(self._vad_end, self._vad_start)  # a later pass can pull the end back
 
     def _schedule_recheck(self, words, speaking: bool) -> None:
         """A sentence that has just ended can be committed once it has stayed put for stable_s:
@@ -760,12 +778,19 @@ class Session:
         said, at = self._said
         return ja.startswith("♪") or (said == _key(en) and time.monotonic() - at < ECHO_S)
 
+    def _drop_interim(self) -> None:
+        """Forget the half-heard line and take it off the screen: an interim with no English and no
+        Japanese tells the client to remove the one it shows under that id."""
+        if self._interim is not None:
+            self._interim = None
+            self.emit({"type": "interim", "id": self.seg_id, "en": "", "ja": ""})
+
     def _finalize(self, en: str, ja: str | None, t_speech_end: float) -> None:
         if ja is None:
             ja = self.engine.translate(en)
         if self._noise(en, ja):
             self._stats["lyrics" if ja.startswith("♪") else "echo"] += 1
-            self._interim = None  # its id goes to whatever is said next
+            self._drop_interim()  # its id goes to whatever is said next
             return
         self._said = (_key(en), time.monotonic())
         lag = int((time.monotonic() - t_speech_end) * 1000)
@@ -773,11 +798,20 @@ class Session:
         self._stats["lines"] += 1
         self._note_topic(self.seg_id, en)
         self.seg_id += 1
-        self.prompt = f"{self.prompt} {en}"[-200:].strip()
+        prompt = f"{self.prompt} {en}".strip()
+        if len(prompt) > 200:  # keep the last 200 characters, starting at a whole word
+            prompt = prompt[-200:].split(" ", 1)[-1]
+        self.prompt = prompt
         self._interim = None
 
     def set_topics(self, on: bool) -> None:
         self.topics_on = on
+        if not on:
+            self._topic_gen += 1
+            with self._lock:
+                proc = self._topic_proc
+            if proc is not None:
+                topics.stop(proc)  # its entry would be dropped anyway, and it holds ~2 GB of the GPU
 
     def _note_topic(self, seg_id: int, en: str) -> None:
         if not (self.cfg.topics and self.topics_on):
@@ -800,13 +834,13 @@ class Session:
             return  # another session's worker has the GPU; this text waits for the next entry
         text, seg, self._topic_buf = " ".join(self._topic_buf), self._topic_seg, []
         self._topic_busy = True
-        threading.Thread(target=self._topic_job, args=(text, seg), daemon=True).start()
+        threading.Thread(target=self._topic_job, args=(text, seg, self._topic_gen), daemon=True).start()
 
-    def _topic_job(self, text: str, seg: int) -> None:
+    def _topic_job(self, text: str, seg: int, gen: int) -> None:
         """Runs beside the subtitle thread: the worker takes seconds and must not stall recognition."""
         try:
             res = topics.summarize(text, self.engine.device, self._hold_topic)
-            if res and not self._closed:
+            if res and not self._closed and gen == self._topic_gen and self.topics_on:
                 self.emit({"type": "topic", "id": self.topic_id, "seg": seg, **res})
                 self.topic_id += 1
         finally:

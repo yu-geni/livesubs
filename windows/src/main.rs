@@ -23,8 +23,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     // a bug that stops the program should at least leave its name in the log
     std::panic::set_hook(Box::new(|info| {
-        core::log_init();
-        core::log(&format!("panic: {info}"));
+        core::log_panic(&format!("panic: {info}"));
     }));
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

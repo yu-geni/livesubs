@@ -298,6 +298,9 @@ impl EngineLink {
             return;
         }
         if new_stream {
+            // audio of the source that was left, still waiting to be sent, would be sent after
+            // the reset and so heard as the start of the new stream
+            self.sh.q.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.sh.reset_new_stream.store(true, SEQ);
         }
         self.sh.reset_pending.store(true, SEQ);
@@ -709,6 +712,9 @@ fn run(st: &mut Link) {
             Ok(()) => {
                 let s2 = sh.clone();
                 let l2 = link.clone();
+                // a goodbye is owed again on this connection: one said on an earlier one would
+                // let a stop cut this socket before its close frame is written
+                sh.said_bye.store(false, SEQ);
                 pump = thread::Builder::new()
                     .name("engine-send".into())
                     .spawn(move || {
@@ -721,10 +727,14 @@ fn run(st: &mut Link) {
                             s2.d(&format!("the sending thread panicked: {}", panic_msg(&p)));
                             shutdown_socket(&s2);
                             l2.store(true, SEQ);
+                            s2.said_bye.store(true, SEQ);
                         }
                         writer
                     })
                     .ok();
+                if pump.is_none() {
+                    sh.said_bye.store(true, SEQ); // no sending thread: nobody will say it
+                }
                 if let Some(ended) = receive_loop(&sh, &mut reader, &link) {
                     sh.d(&ended);
                 }

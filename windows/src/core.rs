@@ -52,13 +52,29 @@ pub fn log_init() {
     if fs::metadata(&path).map(|m| m.len() > 1024 * 1024).unwrap_or(false) {
         let _ = fs::remove_file(&path);
     }
-    *LOG.lock().unwrap() = Some(path);
+    *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
     log(&format!("--- LiveSubs (Rust) start; {}", app_data().1));
 }
 
 pub fn log(msg: &str) {
-    let guard = LOG.lock().unwrap();
-    if let Some(path) = guard.as_ref() {
+    let guard = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    write_log(guard.as_ref(), msg);
+}
+
+/// For the panic hook: never waits for the lock (the panic may have come from inside `log`,
+/// which holds it), and does not start the log afresh, which would throw away what led up to it.
+pub fn log_panic(msg: &str) {
+    let guard = match LOG.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let fallback = guard.is_none().then(|| app_data().0.join("log.txt"));
+    write_log(guard.as_ref().or(fallback.as_ref()), msg);
+}
+
+fn write_log(path: Option<&PathBuf>, msg: &str) {
+    if let Some(path) = path {
         let n = now();
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = write!(f, "{} {}.{:03} {}\r\n", n.date, n.time, n.ms, msg);

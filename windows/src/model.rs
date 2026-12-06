@@ -70,6 +70,14 @@ impl Model {
 
     pub fn on_interim(&mut self, id: i32, ja: &str, en: &str) {
         if id < self.min_id { return; }
+        if ja.is_empty() && en.is_empty() {
+            // the engine dropped the half-heard line (music, noise, a repeat): take it off the screen
+            let conn = self.conn;
+            if self.interim.is_some_and(|uid| self.items.iter().any(|i| i.uid == uid && i.conn == conn && i.id == id)) {
+                self.drop_interim();
+            }
+            return;
+        }
         self.max_id = self.max_id.max(id);
         let conn = self.conn;
         // the line being spoken is the newest one: look from the end

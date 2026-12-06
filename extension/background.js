@@ -52,10 +52,15 @@ async function stop() {
     await ask({ type: 'stop' });
     await chrome.offscreen.closeDocument().catch(() => {});
   }
-  // a window made full screen with the captured page is put back now, whatever the page does
+  // a window made full screen with the captured page is put back now, whatever the page does.
+  // The window is remembered on its own: once the tab is closed (or its capture ended) the
+  // offscreen document no longer knows the tab, and the tab can no longer be looked up.
+  const { capWindow } = await chrome.storage.session.get('capWindow');
+  await chrome.storage.session.remove('capWindow');
+  if (capWindow != null) await restoreWindow(capWindow);
   if (tabId != null) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
-    if (tab) await restoreWindow(tab.windowId);
+    if (tab && tab.windowId !== capWindow) await restoreWindow(tab.windowId);
   }
   await show('off');
 }
@@ -89,6 +94,7 @@ async function start(tab) {
     await show('error', r && r.error ? 'このタブの音声は取得できませんでした: ' + r.error : undefined, tab.id);
     return;
   }
+  await chrome.storage.session.set({ capWindow: tab.windowId });
   await watchFullscreen(tab.id);
 }
 
@@ -108,7 +114,7 @@ async function followFullscreen(tab, on) {
       // a window that is full screen and not by us is the user's own F11: leave it alone
       const win = await chrome.windows.get(tab.windowId);
       if (win.state === 'fullscreen') return;
-      await chrome.storage.session.set({ [key]: win.state });
+      await chrome.storage.session.set({ [key]: win.state, capWindow: tab.windowId });
     }
     await chrome.windows.update(tab.windowId, { state: 'fullscreen' });
   } else {

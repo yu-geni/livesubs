@@ -106,9 +106,22 @@ def check_game_words() -> None:
         ("Find the treasure map.", "宝の地図を探して。", "宝の地図を探して。"),
         ("Check the map, the zone is closing.", "地図を確認して。", "マップを確認して。"),
         ("The music is great.", "音楽が最高。", "音楽が最高。"),
+        ("I play tank, my HP regen is slow.", "私はタンクをプレイし、HP再生が遅い。", "私はタンクをプレイし、HP再生が遅い。"),
     ]:
         got = g(en, ja)
         check(f"game sense: {en}", got == want, f"({got})")
+
+
+def check_mt_cleanup() -> None:
+    """The translation clean-up leaves numbers alone, and topic headings keep their # signs."""
+    import topics
+
+    check("a leading minus is not a dialogue dash", pipeline.MT_ARTIFACT.sub("", "-5度です") == "-5度です")
+    check("a dialogue dash still goes", pipeline.MT_ARTIFACT.sub("", "- こんにちは") == "こんにちは")
+    got = pipeline.MT_LOOP.sub(pipeline._unloop, "10000円、待って待って待って待って待って")
+    check("a loop is cut, a number is not", got == "10000円、待って待って", f"({got})")
+    got = topics._parse("### C#の基礎\n**要約**: #1の話")
+    check("heading keeps C# and #1", got == {"title": "C#の基礎", "summary": "#1の話"}, f"({got})")
 
 
 def check_sticky_reset() -> None:
@@ -281,8 +294,8 @@ def check_topic_slot() -> None:
         s._topic_buf = ["x" * pipeline.TOPIC_CHARS]
         s._topic_seg = 0
     started: list[str] = []
-    a._topic_job = lambda text, seg: started.append("a")
-    b._topic_job = lambda text, seg: started.append("b")
+    a._topic_job = lambda text, seg, gen: started.append("a")
+    b._topic_job = lambda text, seg, gen: started.append("b")
     a._maybe_topic()
     b._maybe_topic()
     time.sleep(0.2)
@@ -302,7 +315,7 @@ def check_topics_asked_for() -> None:
     s = Session(eng, lambda ev: None)  # as the browser page and tools/feed.py connect: no "config"
     s.close()
     started: list[str] = []
-    s._topic_job = lambda text, seg: started.append("x")
+    s._topic_job = lambda text, seg, gen: started.append("x")
     s._note_topic(0, "x" * pipeline.TOPIC_CHARS)
     time.sleep(0.1)
     check("a client that did not ask gets no outline", started == [] and s._topic_buf == [], f"{started} {len(s._topic_buf)}")
@@ -383,6 +396,7 @@ def main() -> None:
 
     check_sentence_ends()
     check_game_words()
+    check_mt_cleanup()
     check_sticky_reset()
     check_soft_reset_finalizes()
     check_interim_throttle()

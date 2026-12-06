@@ -59,6 +59,7 @@ const L_SAVE: u32 = 2; // the settings changed
 const L_POINTER: u32 = 4; // where the pointer is, while click-through
 const L_SHOW_MAIN: u32 = 8; // the tray icon was double clicked: the normal window was asked for
 const L_TRAY: u32 = 16; // Explorer restarted: the icon in the notification area has to go back
+const L_CLOSE: u32 = 32; // a close came while the app was busy: shut down (settings saved, icon gone) once it is free
 
 /// How often the timer that ends a self-test found the app busy (see T_TEST_END).
 static TEST_END_TRIES: AtomicU32 = AtomicU32::new(0);
@@ -425,6 +426,7 @@ impl App {
         if what & L_EVENT != 0 { self.drain(); }
         if what & L_SHOW_MAIN != 0 { self.show_view(true); }
         if what & L_TRAY != 0 { self.tray(true); }
+        if what & L_CLOSE != 0 { let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)); }
     }
 
     unsafe fn hit_test(&self, lp: LPARAM) -> u32 {
@@ -1229,7 +1231,12 @@ unsafe fn process_name(pid: u32) -> Option<(String, String)> {
     if !ok { return None; }
     let path = String::from_utf16_lossy(&buf[..len as usize]);
     let file = path.rsplit('\\').next().unwrap_or("");
-    let name = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file).to_string();
+    let name = if file.len() > 4 && file.as_bytes()[file.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &file[..file.len() - 4] // the last 4 bytes are ASCII here, so this is a character boundary
+    } else {
+        file
+    }
+    .to_string();
     Some((name, path))
 }
 
@@ -1408,7 +1415,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             return LRESULT(0);
         }
-        WM_CLOSE => { with(|a| a.shutdown()); let _ = DestroyWindow(hwnd); return LRESULT(0); }
+        WM_CLOSE => {
+            // Busy further up the stack: destroying the window now would skip the shutdown
+            // (settings unsaved, the tray icon left behind). Close once the app is free.
+            if with(|a| a.shutdown()).is_none() { later(hwnd, L_CLOSE); return LRESULT(0); }
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
+        // Windows is logging off or shutting down: the process ends after this, without a WM_CLOSE
+        WM_ENDSESSION if wp.0 != 0 => { with(|a| a.shutdown()); return LRESULT(0); }
         WM_DESTROY => { PostQuitMessage(0); return LRESULT(0); }
         // Explorer restarted: the icon is gone, and it has to go back even if the app is busy
         m if m != 0 && m == TASKBAR_CREATED.load(Relaxed) => { if with(|a| a.tray(true)).is_none() { later(hwnd, L_TRAY); } }
