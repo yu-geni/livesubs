@@ -106,6 +106,7 @@ def check_game_words() -> None:
         ("Find the treasure map.", "宝の地図を探して。", "宝の地図を探して。"),
         ("Check the map, the zone is closing.", "地図を確認して。", "マップを確認して。"),
         ("The music is great.", "音楽が最高。", "音楽が最高。"),
+        ("He plays the flute.", "彼はフルートを演奏します。", "彼はフルートを演奏します。"),
         ("I play tank, my HP regen is slow.", "私はタンクをプレイし、HP再生が遅い。", "私はタンクをプレイし、HP再生が遅い。"),
     ]:
         got = g(en, ja)

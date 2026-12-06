@@ -48,7 +48,8 @@ EXAMPLES = [
 
 
 def main() -> None:
-    engine = pipeline.Engine(pipeline.Config(topics=False))
+    # the rewording is only used with LFM2 (see Session.translate): compare it there
+    engine = pipeline.Engine(pipeline.Config(topics=False, mt_model="lfm2"))
     for en in EXAMPLES:
         plain = pipeline.plain_english(en)
         print(f"\n{en}")

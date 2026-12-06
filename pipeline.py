@@ -125,6 +125,7 @@ SLANG = _slang(
 PLAY_EN = re.compile(r"\bplay(?:s|ed|ing|ers?)?\b", re.IGNORECASE)
 PLAY_NOT = re.compile(r"\b(?:songs?|music|musical|piano|guitars?|drums?|violin|instruments?|band|concerts?|sing|sang|singing|"
                       r"melody|album|orchestra|karaoke|chords?|tunes?|playlists?|audio|videos?|clips?|movies?|films?|replay|"
+                      r"flutes?|saxophones?|sax|trumpets?|cellos?|harps?|ukuleles?|clarinets?|keyboards?|records?|vinyl|"
                       r"theat(?:er|re)|stage|actors?|actress)\b", re.IGNORECASE)
 PLAY_JA = [("演奏者", "プレイヤー"), ("演奏", "プレイ"), ("演劇", "プレー")]
 # 再生 is also regeneration ("HP再生", "体力の再生"): only replaced where it does not follow one of those.
@@ -493,6 +494,8 @@ class Session:
     def feed(self, pcm: bytes) -> None:
         if len(pcm) % 2:
             pcm = pcm[:-1]  # half a sample would make the whole pending audio unreadable as 16-bit
+        if not pcm:
+            return  # empty messages would pile up in the backlog without counting against its cap
         with self._lock:
             self._pending.append(pcm)
             self._t_last = time.monotonic()
