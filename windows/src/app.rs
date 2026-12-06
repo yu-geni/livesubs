@@ -573,13 +573,17 @@ impl App {
         match cmd {
             Cmd::Pause => {
                 let paused = !self.shared.paused.load(Relaxed);
-                if paused { self.shared.pause_flush.store(15, Relaxed); } // about 1.5 s of silence
+                // about 2 s of silence: longer than the 1.8 s the engine waits before it closes a
+                // sentence that has no end mark, so the last one is confirmed, not left half-shown
+                if paused { self.shared.pause_flush.store(20, Relaxed); }
                 self.shared.paused.store(paused, Relaxed);
                 if !paused { if let Some(e) = &self.engine { e.send_reset(false); } }
                 core::log(if paused { "paused" } else { "resumed" });
             }
             Cmd::Source(app) => {
                 if let Some(c) = &self.capture { c.set_target(&app); }
+                // the sentence of the program that was left ends here; it must not run on into the next one's
+                if let Some(e) = &self.engine { e.send_reset(false); }
                 self.s.capture_app = app;
                 // the sidebar shows the choice too, whichever menu it was made in
                 let label = source_label(&self.s.capture_app);
@@ -1107,7 +1111,7 @@ impl App {
         check("another size is drawn", self.s.ja_size == 28 && (self.model.items.is_empty() || self.view.last_shown > 0));
         self.run(Cmd::Pause);
         // a word about the sound device goes before the pause in the status line, as it always did
-        check("paused", self.shared.paused.load(Relaxed) && self.shared.pause_flush.load(Relaxed) == 15
+        check("paused", self.shared.paused.load(Relaxed) && self.shared.pause_flush.load(Relaxed) == 20
               && (self.conn != Conn::Live || !self.audio_text.is_empty() || self.status() == "一時停止中"));
         self.run(Cmd::Pause);
         check("resumed", !self.shared.paused.load(Relaxed));

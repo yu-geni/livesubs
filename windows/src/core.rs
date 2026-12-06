@@ -249,7 +249,17 @@ pub mod history {
         if fresh {
             let dir = folder();
             let _ = fs::create_dir_all(&dir);
-            *file = Some(dir.join(format!("{}.txt", now().stamp)));
+            // A new stream started within the same second as the last one gets a file of its
+            // own: the name takes a number rather than appending to (and putting a BOM into) that one.
+            let stamp = now().stamp;
+            let mut path = dir.join(format!("{stamp}.txt"));
+            for n in 2..100 {
+                match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => path = dir.join(format!("{stamp}-{n}.txt")),
+                    _ => break,
+                }
+            }
+            *file = Some(path);
         }
         let path = file.as_ref().unwrap();
         let done = fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| {

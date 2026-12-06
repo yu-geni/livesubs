@@ -156,7 +156,11 @@ chrome.runtime.onMessage.addListener((m, sender) => {
   }
   inTurn(async () => {
     if (!(await hasOffscreen())) return;       // stopped in the meantime
-    if (m.state === 'ended') await stop();     // the captured tab was closed
+    if (m.state === 'ended') {                 // the captured tab was closed
+      const now = await capturedTab();
+      if (now != null && m.tab != null && now !== m.tab) return;   // about a capture already replaced
+      await stop();
+    }
     else await show(m.state, undefined, await capturedTab());
   });
 });

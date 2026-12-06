@@ -13,8 +13,10 @@ let capture = null;
 let socket = null;
 let retry = 0;
 
-function tell(state) {
-  chrome.runtime.sendMessage({ to: 'background', state }).catch(() => {});
+// `tab` says which capture an "ended" belongs to: one that arrives after another tab's capture
+// has started must not stop that one.
+function tell(state, tab) {
+  chrome.runtime.sendMessage({ to: 'background', state, tab }).catch(() => {});
 }
 
 function connect() {
@@ -29,8 +31,9 @@ function connect() {
     if (e.code === REPLACED) {
       // a capture in another profile or browser took over: coming back would only start
       // the two taking the app from each other
+      const was = tabId;
       stop();
-      tell('ended');
+      tell('ended', was);
       return;
     }
     tell('waiting');   // the app is not running (yet); keep trying while the tab is captured
@@ -58,9 +61,11 @@ async function start(m) {
     video: false,
   });
   tabId = m.tabId;
+  const mine = m.tabId;
   media.getAudioTracks()[0].addEventListener('ended', () => {
+    if (tabId !== mine) return;   // a capture that has already been replaced
     stop();
-    tell('ended');
+    tell('ended', mine);
   });
 
   // Chrome stops playing a tab to the speakers once it is captured, so play it from here.

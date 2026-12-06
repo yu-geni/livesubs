@@ -23,7 +23,10 @@ def main() -> None:
     for i, line in enumerate(lines):
         m = ENTRY.match(line)
         if m and i + 1 < len(lines) and lines[i + 1].startswith(" "):
-            pairs.append((int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]), m[4], lines[i + 1].strip()))
+            t = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+            if pairs and t < pairs[-1][0] - 12 * 3600:
+                t += 86400 * (1 + (pairs[-1][0] - t) // 86400)  # the history ran past midnight
+            pairs.append((t, m[4], lines[i + 1].strip()))
     if not pairs:
         print("no subtitle lines with English found (the history must be saved with English shown)")
         return
