@@ -132,6 +132,9 @@ PC で再生中の音をそのまま拾うので、ブラウザの共有操作�
 | `--no-interim` | 仮訳をやめて確定文だけ訳す（負荷が下がる。字幕は文の終わりにまとめて出る） |
 | `--no-topics` | 目次を作らない（数分おきの一時的な GPU 使用がなくなる）。目次用モデルのダウンロードもしない |
 | `--asr-model distil-small.en` | 音声認識を小型モデルに（認識用の VRAM が約1.3GB → 0.5GB。聞き取り精度は下がる） |
+| `--asr parakeet-tdt` | 音声認識を NVIDIA Parakeet TDT 0.6B v3 に（試験中）。別の Python 環境で動かすので、初回は数GBのダウンロードと環境づくりに数分かかる。`parakeet-unified` も選べる |
+| `--refine cohere` | 確定した文を Cohere Transcribe 2（2B）でもう一度聞き直し、英語と訳を上書きする（試験中）。最初の表示はそのまま速く、1〜2秒後に正確な文に置き換わる。VRAM が約4.5GB増える。`cohere-nano`（約1.2GB）も選べる |
+| `--nemo-python PATH` / `--cohere-python PATH` | 上の2つを、用意済みの Python 環境で動かす（指定しなければ uv が作る） |
 | `--mt lfm2` | 翻訳モデルを前の LFM2-350M に戻す（VRAM が約1.4GB 減るが、訳は硬め）。`plamo-0.8b`（軽い）、`plamo-8b`（重い）も選べる。既定は `plamo-2b` |
 | `--port 9000` | ポート変更 |
 | `--debug` | 認識結果を毎回ログに出す |
@@ -223,6 +226,8 @@ GPU を2つ（NVIDIA と内蔵）持ち、表示倍率が 250% の PC で測っ�
 | --- | --- | --- |
 | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) / [CTranslate2](https://github.com/OpenNMT/CTranslate2) | 音声認識の実行 | MIT |
 | [distil-large-v3.5](https://huggingface.co/distil-whisper/distil-large-v3.5) | 音声認識モデル | MIT |
+| [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) / [NeMo](https://github.com/NVIDIA/NeMo) | 音声認識モデル（`--asr parakeet-tdt`） | CC-BY-4.0 / Apache 2.0 |
+| [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) / [Transformers](https://github.com/huggingface/transformers) | 確定文の聞き直し（`--refine cohere`） | Apache 2.0 |
 | [Silero VAD](https://github.com/snakers4/silero-vad)（faster-whisper に同梱） | 発話区間の検出 | MIT |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) / [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) | 翻訳モデルと目次用モデルの実行 | MIT |
 | [PLaMo 3 Translate 2B](https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF) | 翻訳モデル（既定） | PLaMo Community License |

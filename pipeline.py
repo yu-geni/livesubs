@@ -12,6 +12,7 @@ import importlib.util
 import logging
 import os
 import re
+import queue
 import threading
 import time
 from collections import Counter
@@ -25,6 +26,7 @@ import numpy as np
 
 import asrcache
 import topics
+from asrremote import REMOTE_MODELS, Worker
 
 log = logging.getLogger("rvt")
 
@@ -54,6 +56,12 @@ ABBREV_INITIAL = re.compile(r"^[a-z]\.$")  # an initial, as in "J. R. R. Tolkien
 # music, and a real bare "thank you" is no loss on a subtitle.
 HALLUCINATIONS = {"thankyou", "thanks", "thankyousomuch", "thankyouverymuch", "thanksforwatching", "thankyouforwatching", "bye", "byebye"}
 ECHO_S = 8.0  # a line of up to three words is not shown again within this many seconds
+# A short piece that continues the line before it is joined to that line instead of becoming
+# one of its own ("I don't remember." | "this." -> "I don't remember this."), if it comes
+# within this many seconds and the two together stay under MERGE_MAX characters.
+MERGE_S = 6.0
+MERGE_MAX = 220
+REFINE_BACKLOG = 4  # committed lines waiting to be heard again; older ones are skipped beyond this
 # Translation models: --mt key -> (Hugging Face repo, GGUF file with {q} for the quantization,
 # how it is asked). PLaMo 3 Translate (PFN) is asked in its own PFML3 format, not by chat messages.
 # plamo-2b is the default: in tools/mtcompare.py it got stream talk (subs, nerf, GG, "3 PM
@@ -183,6 +191,9 @@ class Config:
     open_pause_s: float = 1.8  # ...and an unfinished one: people stop for breath in the middle
     stable_s: float = 0.8  # a sentence end must be this far from the live edge to be committed
     max_s: float = 12.0  # force a cut when a sentence runs longer than this
+    refine_model: str = ""  # a key of asrremote.REMOTE_MODELS: committed lines are heard again by it ("" = off)
+    nemo_python: str = ""  # Python of an environment with NeMo, for the parakeet workers ("" = uv makes one)
+    cohere_python: str = ""  # ...and one with transformers for Cohere Transcribe
 
 
 def _preload_cuda_libs() -> None:
@@ -251,6 +262,43 @@ class Engine:
         from faster_whisper import WhisperModel
         from faster_whisper.vad import VadOptions, get_speech_timestamps
 
+        self._vad = get_speech_timestamps  # the VAD comes from faster-whisper whichever model listens
+        self._vad_opts = VadOptions(threshold=0.5, min_speech_duration_ms=150, min_silence_duration_ms=200, speech_pad_ms=0)
+        self.remote: Worker | None = None
+        self.refiner: Worker | None = None
+        converted = None
+        t0 = time.monotonic()
+        if self.asr_name in REMOTE_MODELS:
+            self.remote = Worker(self.asr_name, self._python_for(self.asr_name))
+            self.asr = None
+            self.asr_name = self.remote.name
+            log.info("ASR %s in its worker, loaded in %.1fs", self.asr_name, time.monotonic() - t0)
+        else:
+            converted = self._load_whisper(device, compute, WhisperModel)
+        if cfg.refine_model:
+            t0 = time.monotonic()
+            self.refiner = Worker(cfg.refine_model, self._python_for(cfg.refine_model))
+            log.info("committed lines are heard again by %s (loaded in %.1fs)", self.refiner.name, time.monotonic() - t0)
+        self._load_mt(device)
+
+        # First calls pay one-off allocation costs; do them before a client is waiting.
+        self.transcribe(np.zeros(SR, dtype=np.float32), "")
+        self.translate("Hello.")
+        _trim_heap()
+
+        if cfg.topics:
+            threading.Thread(target=topics.prefetch, daemon=True).start()
+        if self.remote is None and converted is None and (device, compute) == ("cuda", asrcache.COMPUTE):
+            try:
+                asrcache.build_later(self.asr_name)  # the next start is faster
+            except Exception as e:
+                log.warning("could not start converting %s: %s", self.asr_name, e)
+
+    def _python_for(self, key: str) -> str:
+        return self.cfg.cohere_python if REMOTE_MODELS[key][0].startswith("cohere") else self.cfg.nemo_python
+
+    def _load_whisper(self, device: str, compute: str, WhisperModel):
+        """faster-whisper in this process. Returns the 8-bit copy it was loaded from, if any."""
         t0 = time.monotonic()
         # Weights already in 8 bits, if a copy has been made (asrcache.py): no conversion on the way in.
         converted = asrcache.ready(self.asr_name) if (device, compute) == ("cuda", asrcache.COMPUTE) else None
@@ -265,10 +313,10 @@ class Engine:
         if self.asr is None:
             self.asr = _cached_first(lambda local: WhisperModel(self.asr_name, device=device, compute_type=compute, local_files_only=local))
         _trim_heap()  # here as well: what is allocated next would otherwise pin the freed pages
-        self._vad = get_speech_timestamps
-        self._vad_opts = VadOptions(threshold=0.5, min_speech_duration_ms=150, min_silence_duration_ms=200, speech_pad_ms=0)
         log.info("ASR %s on %s (%s%s) loaded in %.1fs", self.asr_name, device, compute, ", converted copy" if converted else "", time.monotonic() - t0)
+        return converted
 
+    def _load_mt(self, device: str) -> None:
         # One model after the other. Loading the translation model on a second thread meanwhile
         # saved 0.7 s, and once left the engine hanging right after "ASR ... loaded": two
         # libraries bringing up CUDA at the same moment.
@@ -276,6 +324,7 @@ class Engine:
         from llama_cpp import Llama
 
         t0 = time.monotonic()
+        cfg = self.cfg
         repo, file, self._mt_style = MT_MODELS[cfg.mt_model]
         file = file.format(q=cfg.mt_quant)
         self.mt_name = file.removesuffix(".gguf")
@@ -285,19 +334,6 @@ class Engine:
         self.mt = Llama(model_path=path, n_ctx=1024, n_threads=cfg.mt_threads, n_gpu_layers=gpu_layers, kv_overrides=kv, verbose=False)
         self._mt_stop = plamo_stopper(self.mt) if self._mt_style == "plamo" else None
         log.info("MT %s on %s loaded in %.1fs", self.mt_name, device, time.monotonic() - t0)
-
-        # First calls pay one-off allocation costs; do them before a client is waiting.
-        self.transcribe(np.zeros(SR, dtype=np.float32), "")
-        self.translate("Hello.")
-        _trim_heap()
-
-        if cfg.topics:
-            threading.Thread(target=topics.prefetch, daemon=True).start()
-        if converted is None and (device, compute) == ("cuda", asrcache.COMPUTE):
-            try:
-                asrcache.build_later(self.asr_name)  # the next start is faster
-            except Exception as e:
-                log.warning("could not start converting %s: %s", self.asr_name, e)
 
     def speech_spans(self, audio: np.ndarray) -> list[dict]:
         return self._vad(audio, self._vad_opts)
@@ -319,6 +355,14 @@ class Engine:
 
     def transcribe(self, audio: np.ndarray, prompt: str) -> list:
         """Returns faster-whisper Word objects (.word has a leading space, .start/.end in seconds)."""
+        if self.remote is not None:
+            with self.lock:  # one model on the GPU at a time, the translator included
+                _, words = self.remote.transcribe(audio)
+            words = drop_fillers(words)
+            if _text(words) == "you" or _norm(words) in HALLUCINATIONS:
+                self.unheard["thanks"] += 1
+                return []
+            return words
         with self.lock:
             segments, _ = self.asr.transcribe(
                 audio,
@@ -340,6 +384,22 @@ class Engine:
             self.unheard["thanks"] += 1
             return []
         return words
+
+    def refine(self, audio: np.ndarray) -> str:
+        """A committed line's audio heard again by the more accurate model: its text, or "".
+
+        Not under self.lock: the live line must not wait for it. It runs beside the live model on
+        the same GPU, which slows each of them a little but never stalls the subtitles."""
+        if self.refiner is None:
+            return ""
+        text, _ = self.refiner.transcribe(audio)
+        text = drop_fillers_text(text)
+        return "" if _key(text) in HALLUCINATIONS else text
+
+    def close_workers(self) -> None:
+        for w in (self.remote, self.refiner):
+            if w is not None:
+                w.close()
 
     def _mt(self, text: str, repeat_penalty: float) -> tuple[str, bool]:
         """The translation, and whether it was cut off by the length limit."""
@@ -418,6 +478,58 @@ def plamo_stopper(llm):
     return StoppingCriteriaList([lambda input_ids, logits: int(input_ids[-1]) in ids])
 
 
+# Hesitation sounds. Whisper leaves them out by itself; Parakeet and Cohere Transcribe write them
+# down as they were said ("Um, maybe not because I drive"), which on a subtitle is only clutter
+# and gives the translator one more thing to render (えーと、うーん). "Hmm" and "mm-hmm" stay: a
+# line of their own is a reaction, not a hesitation.
+FILLERS = {"uh", "um", "umm", "uhm", "uhh", "erm", "er"}
+# Words a line should not end on when it has to be cut short: the rest of the phrase is still
+# to come ("...she only heard the" | "radio version or something").
+DANGLING = {
+    "the", "a", "an", "my", "your", "his", "her", "our", "their", "its", "this", "that", "these", "those",
+    "to", "of", "and", "or", "but", "so", "with", "at", "in", "on", "for", "from", "by", "about", "like",
+    "i", "i'm", "you", "we", "he", "she", "they", "it's", "is", "was", "are", "were", "be", "because", "if", "when",
+    "than", "then", "just", "really", "very", "not", "don't", "can't", "didn't",
+}
+
+
+def _bare(word: str) -> str:
+    return re.sub(r"[^a-z']+", "", word.lower())
+
+
+def drop_fillers(words: list) -> list:
+    """The words without "uh"/"um". A sentence end that was on the filler moves to the word before,
+    and a filler that began a sentence passes its capital letter on to the word after."""
+    out: list = []
+    cap_next = False
+    for w in words:
+        if _bare(w.word) in FILLERS:
+            end = w.word.strip()[-1:]
+            if end in "?!." and out and not _ends_with(out[-1].word, SENT_END):
+                prev = out[-1].word.rstrip()
+                out[-1].word = (prev[:-1] if prev.endswith(SOFT_END) else prev) + end
+            if w.word.strip()[:1].isupper():
+                cap_next = True
+            continue
+        if cap_next:
+            stripped = w.word.lstrip()
+            w.word = w.word[: len(w.word) - len(stripped)] + stripped[:1].upper() + stripped[1:]
+            cap_next = False
+        out.append(w)
+    return out
+
+
+class _Tok:
+    __slots__ = ("word",)
+
+    def __init__(self, word: str):
+        self.word = word
+
+
+def drop_fillers_text(text: str) -> str:
+    return "".join(t.word for t in drop_fillers([_Tok(" " + t) for t in text.split()])).strip()
+
+
 def _text(words) -> str:
     return "".join(w.word for w in words).strip()
 
@@ -428,6 +540,15 @@ def _norm(words) -> str:
 
 def _key(en: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", en.lower())
+
+
+def _plausible(en: str, text: str) -> bool:
+    """Is the refining model's text a rewrite of the same stretch, not something else it heard?
+
+    It hears the line's audio only, edges included, so it can pick up a word of the next line
+    or hallucinate over music. A rewrite that differs wildly in length is not taken."""
+    a, b = len(en.split()), len(text.split())
+    return b <= max(2 * a, a + 4) and (b >= a / 2 or a <= 3)
 
 
 def _ends_with(word: str, marks: tuple[str, ...]) -> bool:
@@ -473,8 +594,16 @@ class Session:
         self._stats: Counter = Counter()
         self._unheard_seen: Counter = Counter()
         self._t_stats = time.monotonic()
+        # Lines already on screen that may still change: joined with a piece that continues them,
+        # or rewritten by the refining model. Shared by the subtitle thread and the refine thread.
+        self._rlock = threading.Lock()
+        self._stream_gen = 0  # bumped on a new stream: a rewrite for a line of the old one is dropped
+        self._ver: dict[int, int] = {}  # line id -> how often it has changed; a rewrite of an older version is dropped
+        self._refine_q: queue.Queue = queue.Queue()
         self._clear()
         threading.Thread(target=self._run, daemon=True).start()
+        if getattr(engine, "refiner", None) is not None:
+            threading.Thread(target=self._refine_loop, daemon=True).start()
 
     def _clear(self) -> None:
         self.buf = np.zeros(0, dtype=np.float32)
@@ -490,6 +619,7 @@ class Session:
         self._vad_start: int | None = None  # where the speech in the buffer begins
         self._vad_end: int | None = None  # ...and where it last stopped
         self._vad_open = False  # the last span was still going on at the end of the audio
+        self._last_final: tuple[int, str, np.ndarray | None, float] | None = None  # (id, en, audio, when) of the line before
 
     def feed(self, pcm: bytes) -> None:
         if len(pcm) % 2:
@@ -534,6 +664,7 @@ class Session:
     def close(self) -> None:
         self._closed = True
         self._wake.set()
+        self._refine_q.put(None)
         with self._lock:
             proc = self._topic_proc
         if proc is not None:
@@ -599,6 +730,8 @@ class Session:
         if reset == "new":
             self._topic_buf = []
             self._topic_gen += 1
+            with self._rlock:
+                self._stream_gen += 1
             self.seg_id += 1  # the id of a half-shown interim is never reused for new content
             # An outline entry still being written is about the stream that was left: the
             # client throws it away, and until it is done the worker holds ~2 GB of the GPU.
@@ -667,7 +800,7 @@ class Session:
                 cut = dur - KEEP / SR
             else:  # speech goes on, but Whisper has not put the newest sounds into words yet: keep them
                 cut = min(done[-1].end, dur - KEEP / SR)
-            self._finalize(_text(done), None, t_end - (dur - done[-1].end))
+            self._finalize(_text(done), None, t_end - (dur - done[-1].end), self._audio_upto(int(cut * SR)))
             self._drop_front(int(cut * SR))
             for w in rest:
                 w.start, w.end = w.start - cut, w.end - cut
@@ -751,9 +884,33 @@ class Session:
             if _ends_with(words[i].word, SENT_END) and prev.startswith(_norm(words[: i + 1])):
                 return i + 1
         if dur > self.cfg.max_s and settled:
-            soft = [i for i in settled if _ends_with(words[i].word, SENT_END + SOFT_END)]
-            return (soft[-1] if soft else settled[-1]) + 1
+            return self._forced_cut(words, settled, dur) + 1
         return 0
+
+    @staticmethod
+    def _forced_cut(words, settled: list[int], dur: float) -> int:
+        """The word to end a line on when the speaker has gone on too long for one.
+
+        The last full stop or comma used to be taken, else simply the last settled word, and when
+        the model had stopped punctuating that put the cut anywhere: "...she only heard the" |
+        "radio version or something." Now the breaks in between words decide, with punctuation
+        as a bonus and a word that cannot end a phrase as a penalty. A cut in the first two seconds
+        or three words is not taken: it leaves a scrap of a line and the long rest still to come.
+        """
+        def score(i: int) -> float:
+            w = words[i]
+            gap = (words[i + 1].start - w.end) if i + 1 < len(words) else 0.0
+            sc = min(gap, 1.0)
+            if _ends_with(w.word, SENT_END):
+                sc += 0.6
+            elif _ends_with(w.word, SOFT_END):
+                sc += 0.3
+            if _bare(w.word) in DANGLING:
+                sc -= 0.5
+            return sc
+
+        late = [i for i in settled if i >= 2 and words[i].end >= 2.0] or settled
+        return max(late, key=lambda i: (score(i), i))
 
     def _interim_ja(self, en: str, ended: bool) -> str:
         """The Japanese for the sentence that is still being spoken.
@@ -788,7 +945,36 @@ class Session:
             self._interim = None
             self.emit({"type": "interim", "id": self.seg_id, "en": "", "ja": ""})
 
-    def _finalize(self, en: str, ja: str | None, t_speech_end: float) -> None:
+    def _audio_upto(self, n: int) -> np.ndarray | None:
+        """A copy of the line's audio for the refining model (None when there is none to hear it)."""
+        if getattr(self.engine, "refiner", None) is None:
+            return None
+        return self.buf[: max(0, n)].copy()
+
+    @staticmethod
+    def _continues(prev, en: str) -> bool:
+        """Does this short line carry on the one before it?
+
+        The line before was closed by a pause (music, a breath) or cut for length while the
+        speaker was mid-phrase, so on its own each half translates to something odd: 覚えていません。
+        and これ。 for "I don't remember | this", or ジェスチャー。 alone for "...sassy | gestures."
+        """
+        if prev is None or time.monotonic() - prev[3] > MERGE_S:
+            return False
+        pen = prev[1]
+        if not pen or len(pen) + len(en) > MERGE_MAX:
+            return False
+        n = len(en.split())
+        if not _ends_with(pen.split()[-1], SENT_END):
+            return n <= 6  # the line before never finished
+        return pen.endswith(".") and en[:1].islower() and n <= 3  # "remember." + "this."
+
+    def _finalize(self, en: str, ja: str | None, t_speech_end: float, audio: np.ndarray | None = None) -> None:
+        with self._rlock:
+            prev = self._last_final
+        if self._continues(prev, en):
+            self._merge(prev, en, audio)
+            return
         if ja is None:
             ja = self.engine.translate(en)
         if self._noise(en, ja):
@@ -797,15 +983,97 @@ class Session:
             return
         self._said = (_key(en), time.monotonic())
         lag = int((time.monotonic() - t_speech_end) * 1000)
-        self.emit({"type": "final", "id": self.seg_id, "en": en, "ja": ja, "lag_ms": lag})
+        line = self.seg_id
+        with self._rlock:
+            self.emit({"type": "final", "id": line, "en": en, "ja": ja, "lag_ms": lag})
+            self._last_final = (line, en, audio, time.monotonic())
+            ver = self._bump(line)
+        self._refine_later(line, ver, en, audio)
         self._stats["lines"] += 1
-        self._note_topic(self.seg_id, en)
+        self._note_topic(line, en)
         self.seg_id += 1
         prompt = f"{self.prompt} {en}".strip()
         if len(prompt) > 200:  # keep the last 200 characters, starting at a whole word
             prompt = prompt[-200:].split(" ", 1)[-1]
         self.prompt = prompt
         self._interim = None
+
+    def _bump(self, line: int) -> int:
+        """Record a change to a line on screen (under _rlock); returns its new version."""
+        ver = self._ver.get(line, 0) + 1
+        self._ver[line] = ver
+        while len(self._ver) > 64:
+            del self._ver[min(self._ver)]
+        return ver
+
+    def _merge(self, prev, en: str, audio: np.ndarray | None) -> None:
+        """Join a continuing piece onto the line before: that line is sent again under its own id."""
+        self._drop_interim()  # the piece was showing as the next line; that id stays free
+        line = prev[0]
+        # Held across the translation, so the refine thread cannot rewrite the line in between
+        # (it waits at most one translation, about 0.1 s).
+        with self._rlock:
+            lf = self._last_final
+            if lf is None or lf[0] != line:
+                lf = None
+            else:
+                _, pen, paudio, _ = lf  # the line as it is now: the refining model may have rewritten it
+                if pen.endswith(".") and en[:1].islower():
+                    pen = pen[:-1]
+                merged = f"{pen} {en}"
+                ja = self.engine.translate(merged)
+                both = None if paudio is None or audio is None else np.concatenate([paudio, audio])
+                self.emit({"type": "final", "id": line, "en": merged, "ja": ja, "lag_ms": -1, "revised": True})
+                self._last_final = (line, merged, both, time.monotonic())
+                ver = self._bump(line)
+        if lf is None:  # the line before belongs to a stream that was left: this one stands alone
+            self._interim = None
+            with self._rlock:
+                self._last_final = None
+            self._finalize(en, None, time.monotonic(), audio)
+            return
+        self._stats["merged"] += 1
+        self._said = (_key(merged), time.monotonic())
+        self._refine_later(line, ver, merged, both)
+        if self.cfg.topics and self.topics_on:
+            self._topic_buf.append(en)
+        self._interim = None
+
+    def _refine_later(self, line: int, ver: int, en: str, audio: np.ndarray | None) -> None:
+        if audio is None or getattr(self.engine, "refiner", None) is None or len(audio) < int(0.3 * SR):
+            return
+        self._refine_q.put((line, ver, en, audio, self._stream_gen))
+
+    def _refine_loop(self) -> None:
+        """Hears committed lines again with the more accurate model and rewrites them on screen.
+
+        The live model decides where a line ends (its word times are steady); the refining model
+        only supplies the words for that stretch of audio, a second or so later."""
+        while True:
+            job = self._refine_q.get()
+            if job is None or self._closed:
+                return
+            if self._refine_q.qsize() >= REFINE_BACKLOG:
+                self._stats["refine_skipped"] += 1  # fallen behind: newer lines matter more
+                continue
+            line, ver, en, audio, gen = job
+            try:
+                text = self.engine.refine(audio)
+            except Exception as e:
+                log.warning("refining a line failed: %s", e)
+                continue
+            if not text or _key(text) == _key(en) or not _plausible(en, text):
+                continue
+            ja = self.engine.translate(text)
+            with self._rlock:
+                if gen != self._stream_gen or self._ver.get(line) != ver:
+                    continue  # the line changed meanwhile (joined with the next piece, or a new stream)
+                self.emit({"type": "final", "id": line, "en": text, "ja": ja, "lag_ms": -1, "revised": True})
+                ver = self._bump(line)
+                if self._last_final is not None and self._last_final[0] == line:
+                    lf = self._last_final
+                    self._last_final = (line, text, lf[2], lf[3])
+            self._stats["refined"] += 1
 
     def set_topics(self, on: bool) -> None:
         self.topics_on = on
@@ -867,4 +1135,4 @@ class Session:
         if self._interim is not None:
             en, ja = self._interim
             fresh = self.cfg.interim and self._mt_done[0] == en  # not a translation of an earlier, shorter line
-            self._finalize(en, ja if fresh else None, t_end)
+            self._finalize(en, ja if fresh else None, t_end, self._audio_upto(len(self.buf)))

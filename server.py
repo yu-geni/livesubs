@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import WSCloseCode, WSMsgType, web
 
+from asrremote import REMOTE_MODELS
 from pipeline import MT_MODELS, Config, Engine, Session
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -117,6 +118,7 @@ async def close_clients(app: web.Application) -> None:
 async def stop_workers(app: web.Application) -> None:
     """An outline worker is a process of its own: it would hold the GPU after the server is gone."""
     app[ENGINE].stop_topic_procs()
+    app[ENGINE].close_workers()
 
 
 def exit_when_idle(limit: int):
@@ -143,7 +145,14 @@ def main() -> None:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
-    p.add_argument("--asr-model", default="", help="faster-whisper model (default: distil-large-v3.5 on GPU, distil-small.en on CPU)")
+    p.add_argument("--asr-model", "--asr", default="",
+                   help="speech model: a faster-whisper model (default: distil-large-v3.5 on GPU, distil-small.en on CPU)"
+                   f" or one that runs in a worker process: {', '.join(REMOTE_MODELS)}")
+    p.add_argument("--refine", default="", choices=["", *REMOTE_MODELS], metavar="MODEL",
+                   help="hear each committed line again with this more accurate model and rewrite it on screen"
+                   " (e.g. cohere; off by default)")
+    p.add_argument("--nemo-python", default="", metavar="PATH", help="Python of an environment with NeMo for the parakeet models (default: uv makes one)")
+    p.add_argument("--cohere-python", default="", metavar="PATH", help="Python of an environment with transformers for Cohere Transcribe (default: uv makes one)")
     p.add_argument("--compute-type", default="", help="CTranslate2 compute type (default: int8_float16 on GPU, int8 on CPU)")
     p.add_argument("--mt", default=Config.mt_model, choices=list(MT_MODELS), help="translation model (default %(default)s)")
     p.add_argument("--mt-quant", default="Q4_K_M", help="GGUF quantization of the translation model")
@@ -155,6 +164,8 @@ def main() -> None:
     p.add_argument("--exit-when-idle", type=int, default=0, metavar="SEC", help="quit after SEC seconds without a client (used by the Windows app)")
     p.add_argument("--debug", action="store_true", help="log every recognition pass")
     args = p.parse_args()
+    if args.refine and args.refine == args.asr_model:
+        p.error("--refine names the model that already listens (--asr): pick a different one")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     for noisy in ("faster_whisper", "httpx", "httpx2", "aiohttp.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
@@ -172,6 +183,9 @@ def main() -> None:
             interim=not args.no_interim,
             open_pause_s=args.open_pause,
             topics=not args.no_topics,
+            refine_model=args.refine,
+            nemo_python=args.nemo_python,
+            cohere_python=args.cohere_python,
         )
     )
     app = web.Application(middlewares=[local_only, no_cache])

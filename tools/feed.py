@@ -48,7 +48,9 @@ async def main() -> None:
                 continue
             ev = json.loads(msg.data)
             t = (time.monotonic() - t0) * args.speed
-            if ev["type"] == "final":
+            if ev["type"] == "final" and ev.get("revised"):
+                print(f"[{t:6.1f}s  revised  ] #{ev['id']} {ev['en']}\n{'':24}→ {ev['ja']}")
+            elif ev["type"] == "final":
                 lags.append(ev["lag_ms"])
                 print(f"[{t:6.1f}s lag {ev['lag_ms']:4d}ms] #{ev['id']} {ev['en']}\n{'':24}→ {ev['ja']}")
             elif ev["type"] == "interim":
