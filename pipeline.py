@@ -63,9 +63,8 @@ ECHO_S = 8.0  # a line of up to three words is not shown again within this many 
 # the talk four seconds after it were joined when the time on screen was used.
 MERGE_GAP = 2.5
 MERGE_MAX = 220
-# Words that turn a sentence around. A rewrite that adds or drops one is not taken unless it
-# only adds words the live model missed at the start: "I don't know." came back as "I know."
-# where music started under the end of the line.
+# Words that turn a sentence around. A rewrite that drops one along with a word is not taken:
+# "I don't know." came back as "I know." where music started under the end of the line.
 NEGATIONS = {"not", "no", "never", "nothing", "nobody", "none", "cannot"}
 REFINE_BACKLOG = 4  # committed lines waiting to be heard again; older ones are skipped beyond this
 # Translation models: --mt key -> (Hugging Face repo, GGUF file with {q} for the quantization,
@@ -572,8 +571,11 @@ def _plausible(en: str, text: str) -> bool:
     a, b = len(en.split()), len(text.split())
     if not (b <= max(2 * a, a + 4) and (b >= a / 2 or a <= 3)):
         return False
-    if _negations(en) != _negations(text) and _key(en) not in _key(text):
-        return False  # "I haven't heard it" for "Heard it" is taken; "I know" for "I don't know" is not
+    if _negations(en) != _negations(text) and b < a and _key(en) not in _key(text):
+        # A word lost (under music, at the edge) is the likely cause: "I know." for "I don't know."
+        # is not taken. A word heard differently is: "I even want to" for "I don't want to", and
+        # so is "I haven't heard it" for "Heard it", where the live model missed the start.
+        return False
     wa, wb = {_bare(t) for t in en.split()} - {""}, {_bare(t) for t in text.split()} - {""}
     return a < 3 or len(wa & wb) >= 0.4 * min(len(wa), len(wb))
 

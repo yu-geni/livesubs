@@ -441,6 +441,8 @@ def check_refine() -> None:
     check("a rewrite that drops a \"not\" is not taken", len(fin) == 1, str(fin))
     check("...but one that adds what the live model missed at the start is",
           pipeline._plausible("Heard it in 20 years.", "I haven't heard it in 20 years."))
+    check("...and so is one that heard the word differently",
+          pipeline._plausible("I don't want to do original music.", "I even want to do original music."))
     plain = StubEngine(Config())
     s2, out2 = session(plain)
     check("without a refining model no audio is kept", s2._audio_upto(SR) is None)
