@@ -9,6 +9,44 @@ pub struct Item { pub uid: u64, pub conn: u32, pub id: i32, pub ja: String, pub 
 pub struct Topic { pub conn: u32, pub k: i32, pub seg: i32, pub title: String, pub summary: String, pub time: String }
 
 pub const MAX_ITEMS: usize = 5000;
+/// The connection lines read back from a history file belong to: no live one ever gets it.
+pub const RESTORED: u32 = u32::MAX;
+
+/// What a history file holds, in its order: a line (HH:MM:SS, Japanese, English, a rewrite of an
+/// earlier line) or a 目次 entry (HH:MM, title, summary).
+#[derive(Debug, PartialEq)]
+pub enum Saved { Line(String, String, String, bool), Topic(String, String, String) }
+
+/// The history file read back (core::history writes it): "[HH:MM:SS] 日本語", the English below
+/// it indented to the same column, and "■ HH:MM 見出し ― 要約" for a 目次 entry.
+pub fn parse_history(text: &str) -> Vec<Saved> {
+    let mut out: Vec<Saved> = Vec::new();
+    for raw in text.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some((time, ja)) = rest.split_once("] ") else { continue };
+            if time.len() != 8 || !time.bytes().all(|b| b.is_ascii_digit() || b == b':') { continue; }
+            let (ja, revised) = match ja.strip_prefix("（訂正）") { Some(j) => (j, true), None => (ja, false) };
+            out.push(Saved::Line(time.into(), ja.into(), String::new(), revised));
+        } else if let Some(rest) = line.strip_prefix("■ ") {
+            let (hm, body) = rest.split_once(' ').unwrap_or((rest, ""));
+            let (title, summary) = body.split_once(" ― ").unwrap_or((body, ""));
+            out.push(Saved::Topic(hm.into(), title.into(), summary.into()));
+        } else if line.starts_with("           ") {
+            // the English of the line above
+            if let Some(Saved::Line(_, _, en, _)) = out.last_mut() {
+                if en.is_empty() { *en = line.trim().into(); }
+            }
+        }
+    }
+    out
+}
+
+/// How much two English lines share, for finding the line a rewrite belongs to.
+fn overlap(a: &str, b: &str) -> usize {
+    let words: std::collections::HashSet<String> = a.split_whitespace().map(|w| w.to_lowercase()).collect();
+    b.split_whitespace().filter(|w| words.contains(&w.to_lowercase())).count()
+}
 
 #[derive(Default)]
 pub struct Model {
@@ -47,6 +85,58 @@ impl Model {
         self.items.push(Item { uid: self.next_uid, conn: self.conn, id, ja: ja.into(), en: en.into(), dim, time, show_time });
         if self.items.len() > MAX_ITEMS { self.items.remove(0); }
         self.next_uid
+    }
+
+    /// Lines and 目次 from a history file go in above what is on show, as lines of a connection
+    /// of their own (RESTORED), so nothing the engine sends can touch them.
+    /// Returns how many lines came back.
+    pub fn restore(&mut self, saved: &[Saved], until: &str) -> usize {
+        let mut items: Vec<Item> = Vec::new();
+        let mut topics: Vec<Topic> = Vec::new();
+        for s in saved {
+            match s {
+                Saved::Line(time, ja, en, revised) => {
+                    let hm: String = time.chars().take(5).collect();
+                    // a rewrite replaces the recent line it is closest to
+                    if *revised && !items.is_empty() {
+                        let from = items.len().saturating_sub(3);
+                        let best = (from..items.len()).max_by_key(|&i| (overlap(&items[i].en, en), i)).unwrap();
+                        (items[best].ja, items[best].en) = (ja.clone(), en.clone());
+                        continue;
+                    }
+                    self.next_uid += 1;
+                    let id = items.len() as i32;
+                    items.push(Item { uid: self.next_uid, conn: RESTORED, id, ja: ja.clone(), en: en.clone(), dim: false, time: hm, show_time: false });
+                }
+                Saved::Topic(hm, title, summary) => {
+                    // it starts at the first line of its minute; one saved by an older build
+                    // carries the minute it was made in, which is a little later
+                    let seg = items.iter().position(|i| i.time.as_str() >= hm.as_str()).unwrap_or(items.len().saturating_sub(1)) as i32;
+                    let k = -(topics.len() as i32) - 1;
+                    topics.push(Topic { conn: RESTORED, k, seg, title: title.clone(), summary: summary.clone(), time: hm.clone() });
+                }
+            }
+        }
+        let n = items.len();
+        if n == 0 { return 0; }
+        self.next_uid += 1;
+        items.push(Item { uid: self.next_uid, conn: RESTORED, id: n as i32, ja: format!("――― ここまで前回の字幕（{until}）―――"), en: String::new(),
+                          dim: true, time: String::new(), show_time: false });
+        let mut prev = String::new();
+        for i in items.iter_mut() {
+            if i.time.is_empty() { continue; }
+            i.show_time = i.time != prev;
+            prev = i.time.clone();
+        }
+        items.extend(self.items.drain(..));
+        let cut = items.len().saturating_sub(MAX_ITEMS);
+        self.items = items.split_off(cut);
+        topics.extend(self.topics.drain(..));
+        let cut = topics.len().saturating_sub(MAX_ITEMS);
+        self.topics = topics.split_off(cut);
+        self.topics_rev += 1;
+        self.ever_had_subtitle = true;
+        n
     }
 
     /// The user switched to another stream: empty the screen, and ignore whatever the engine

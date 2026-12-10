@@ -240,14 +240,39 @@ pub mod history {
         append(&text);
     }
 
-    pub fn topic(title: &str, summary: &str) {
-        let mut text = format!("\r\n■ {} {title}", now().hm);
+    /// `hm` is the minute the topic starts at (its first line's), which is where reading the
+    /// file back puts it.
+    pub fn topic(hm: &str, title: &str, summary: &str) {
+        let mut text = format!("\r\n■ {hm} {title}");
         if !summary.is_empty() { text += &format!(" ― {summary}"); }
         append(&(text + "\r\n\r\n"));
     }
 
     /// The next line starts a new file (the user switched to another stream).
     pub fn new_file() { *FILE.lock().unwrap() = None; }
+
+    /// Files already read back into the window, so that reading again goes one file further back.
+    static READ: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// The newest history file that is neither the one being written nor one already read back.
+    pub fn previous() -> Option<PathBuf> {
+        let current = FILE.lock().unwrap().clone();
+        let read = READ.lock().unwrap();
+        let mut files: Vec<PathBuf> = fs::read_dir(folder()).ok()?.flatten().map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "txt").unwrap_or(false))
+            .filter(|p| Some(p) != current.as_ref() && !read.contains(p))
+            .collect();
+        files.sort();
+        files.pop()
+    }
+
+    /// The file was read back into the window. With nothing written yet in this run, its lines
+    /// go on in that file, so a restart after a crash keeps one file for the whole stream.
+    pub fn read_back(path: &Path) {
+        READ.lock().unwrap().push(path.to_path_buf());
+        let mut file = FILE.lock().unwrap();
+        if file.is_none() { *file = Some(path.to_path_buf()); }
+    }
 
     fn append(text: &str) {
         let mut file = FILE.lock().unwrap();

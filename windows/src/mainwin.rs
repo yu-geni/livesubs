@@ -43,6 +43,7 @@ const JUMP: &str = "↓ 最新へ";
 const NO_TOPICS: &str = "話題が出るとここに並びます";
 const EXPANDER: &str = "透過モードの設定";
 const SETTINGS: &str = "設定";
+const RESTORE: &str = "前回の字幕を読み込む";
 
 /// What the sidebar's status block shows; the controller fills it in on every redraw.
 pub struct Status {
@@ -537,6 +538,18 @@ impl MainWin {
             let bw = MainWin::text_w(&l) + px(20.0);
             id += 1;
             rows.push(Row { id, y, h: hh + px(12.0), x: lx, w: bw, text: "保存先を開く".into(), lay: Some(l), kind: Kind::Btn(Cmd::OpenHistory) });
+            // beside it: the last run's subtitles back above the transcript (one file further
+            // back with every press)
+            let (l2, _) = self.lay(RESTORE, false, 12.0, w)?;
+            let bw2 = MainWin::text_w(&l2) + px(20.0);
+            let x2 = lx + bw + px(8.0);
+            id += 1;
+            if x2 + bw2 <= lx + w {
+                rows.push(Row { id, y, h: hh + px(12.0), x: x2, w: bw2, text: RESTORE.into(), lay: Some(l2), kind: Kind::Btn(Cmd::Restore) });
+            } else {
+                y += hh + px(12.0) + px(6.0);
+                rows.push(Row { id, y, h: hh + px(12.0), x: lx, w: bw2, text: RESTORE.into(), lay: Some(l2), kind: Kind::Btn(Cmd::Restore) });
+            }
             y += hh + px(12.0) + px(8.0);
         }
         cap!("音声の取得元", 11.0, DIM, 2.0);
