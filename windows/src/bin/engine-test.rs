@@ -671,6 +671,12 @@ fn parse_checks(report: &str) -> i32 {
             format!("kind={} id={} lag={} en={} ja={}", m.kind, m.id, m.lag_ms, m.en, m.ja),
         );
 
+        let j = r#"{"type":"final","id":7,"en":"The next thing, done.","ja":"次のことは終わり。","lag_ms":-1,"revised":true}"#;
+        let m = parse(j).unwrap();
+        chk("final-revised", m.kind == "final" && m.id == 7 && m.revised && m.lag_ms == -1, format!("revised={} lag={}", m.revised, m.lag_ms));
+        let m = parse(r#"{"type":"final","id":7,"en":"x","ja":"y","lag_ms":5}"#).unwrap();
+        chk("final-not-revised", !m.revised, format!("revised={}", m.revised));
+
         let j = r#"{"type":"topic","id":2,"seg":31,"title":"量子計算の基礎","summary":"話者は量子ビットの説明をした。"}"#;
         let m = parse(j).unwrap();
         chk(

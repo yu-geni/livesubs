@@ -660,7 +660,10 @@ impl App {
             "interim" => { self.err_text.clear(); self.model.on_interim(m.id, &m.ja, &m.en); }
             "final" => {
                 self.err_text.clear();
-                if self.model.on_final(m.id, &m.ja, &m.en, m.lag_ms) && keep && !m.ja.is_empty() { history::line(&m.ja, &m.en); }
+                // A rewritten line goes into the history again, marked: the log is append-only.
+                if self.model.on_final(m.id, &m.ja, &m.en, m.lag_ms) && keep && !m.ja.is_empty() {
+                    if m.revised { history::line(&format!("（訂正）{}", m.ja), &m.en); } else { history::line(&m.ja, &m.en); }
+                }
             }
             "topic" => { if self.model.on_topic(m.id, m.seg, &m.title, &m.summary) && keep { history::topic(&m.title, &m.summary); } }
             "error" => { self.err_text = format!("サーバーエラー: {}", m.error); core::log(&format!("server error: {}", m.error)); }

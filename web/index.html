@@ -297,7 +297,7 @@ function onFinal(m) {
     finals.sort(function (a, b) { return a.id - b.id; });
   }
   trimFinals();
-  if (typeof m.lag_ms === 'number' && isFinite(m.lag_ms)) {
+  if (typeof m.lag_ms === 'number' && isFinite(m.lag_ms) && m.lag_ms >= 0) {
     lagText.textContent = '遅延: ' + Math.round(m.lag_ms) + ' ms';
   }
   render();

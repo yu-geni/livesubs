@@ -4,11 +4,12 @@
 音声もテキストも外部には送信しません。
 
 > **English:** LiveSubs shows live Japanese subtitles for English speech playing on your PC, such as a Twitch or
-> YouTube live stream. Everything runs locally: voice activity detection, speech recognition (faster-whisper,
-> distil-large-v3.5) and translation (PLaMo 3 Translate 2B) run on your own NVIDIA GPU inside WSL2, and no audio or text
+> YouTube live stream. Everything runs locally: voice activity detection, speech recognition (NVIDIA Parakeet TDT
+> 0.6B v3 for the live line, Cohere Transcribe 2 rewriting each finished sentence) and translation (PLaMo 3 Translate
+> 2B) run on your own NVIDIA GPU inside WSL2, and no audio or text
 > leaves the machine. A small native Windows app shows the subtitles in a window or in a transparent overlay on top of
 > the stream, about one second after the end of each sentence. It needs Windows 11, WSL2 (Ubuntu), an NVIDIA GPU with
-> about 3 GB of free VRAM, [uv](https://docs.astral.sh/uv/) and, to build the app, [Rust](https://rustup.rs). The app's
+> about 10 GB of free VRAM (about 3 GB with `--asr distil-large-v3.5 --refine off`), [uv](https://docs.astral.sh/uv/) and, to build the app, [Rust](https://rustup.rs). The app's
 > interface and the rest of this README are in Japanese.
 
 ![通常表示の画面。左に日本語と英語の字幕、右に状態・目次・設定](docs/screenshot.png)
@@ -19,11 +20,12 @@
 
 - Windows 11（Windows 10 では試していません）
 - WSL2 の Ubuntu（管理者の PowerShell で `wsl --install` を実行すると入る標準の構成）
-- NVIDIA の GPU と、Windows 側のドライバー。VRAM は約3GB 使います（目次を作る数秒間だけ、さらに約2GB）。
+- NVIDIA の GPU と、Windows 側のドライバー。VRAM は約10GB 使います（目次を作る数秒間だけ、さらに約2GB）。
+  足りないときは `--refine cohere-nano`（約6.5GB）や `--asr distil-large-v3.5 --refine off`（約3GB）で軽くできます
   WSL の中に CUDA を入れる必要はありません（必要なライブラリは自動で入ります）
 - WSL の中に [uv](https://docs.astral.sh/uv/)。Python 本体とライブラリは uv が用意します
 - WSL の中に [Rust](https://rustup.rs)。Windows アプリのビルドに使います（Visual Studio などは要りません）
-- 空き容量 約13.5GB（Rust 約1.5GB、ライブラリ 約4.4GB、モデル 約3.2GB、目次用モデル 約1.5GB、認識モデルの変換した写し 約0.8GB）
+- 空き容量 約30GB（Rust 約1.5GB、ライブラリ 約4.4GB、音声認識用の Python 環境2つ 約13GB、モデル 約8GB、目次用モデル 約1.5GB）
 - タブを1つだけ字幕にしたい場合は Chrome
 
 ## 入れ方
@@ -123,7 +125,8 @@ PC で再生中の音をそのまま拾うので、ブラウザの共有操作�
 
 白い文字が確定した字幕、薄い斜体は話している途中の仮訳です（文が終わると確定に置き換わります）。
 
-初回だけモデルのダウンロード（約3.2GB、`--no-topics` を付けなければ目次用にさらに約1.5GB）と GPU の初期化で1〜2分かかります。2回目以降の起動は数秒です。
+初回だけ、音声認識用の Python 環境づくりとモデルのダウンロード（合わせて約20GB）で数分〜十数分かかります。
+2回目以降は、字幕が出始めるまで約30秒です。文を聞き直す Cohere はその後ろで読み込まれ、読み込みが終わった時点から確定した文の上書きが始まります。
 
 ## 軽くしたいとき / オプション
 
@@ -132,6 +135,9 @@ PC で再生中の音をそのまま拾うので、ブラウザの共有操作�
 | `--no-interim` | 仮訳をやめて確定文だけ訳す（負荷が下がる。字幕は文の終わりにまとめて出る） |
 | `--no-topics` | 目次を作らない（数分おきの一時的な GPU 使用がなくなる）。目次用モデルのダウンロードもしない |
 | `--asr-model distil-small.en` | 音声認識を小型モデルに（認識用の VRAM が約1.3GB → 0.5GB。聞き取り精度は下がる） |
+| `--asr distil-large-v3.5` | 音声認識を前の faster-whisper に戻す（起動が速く、VRAM も約3GB少ない。聞き取りと区切りの精度は下がる）。`parakeet-unified` も選べる |
+| `--refine off` | 確定した文の聞き直し（Cohere Transcribe 2）をやめる（VRAM が約4.5GB減る）。`--refine cohere-nano` なら軽い版（約1.2GB）で聞き直す |
+| `--nemo-python PATH` / `--cohere-python PATH` | 音声認識の各モデルを、用意済みの Python 環境で動かす（指定しなければ uv が作る） |
 | `--mt lfm2` | 翻訳モデルを前の LFM2-350M に戻す（VRAM が約1.4GB 減るが、訳は硬め）。`plamo-0.8b`（軽い）、`plamo-8b`（重い）も選べる。既定は `plamo-2b` |
 | `--port 9000` | ポート変更 |
 | `--debug` | 認識結果を毎回ログに出す |
@@ -143,13 +149,16 @@ PC で再生中の音をそのまま拾うので、ブラウザの共有操作�
 ```
 ブラウザ（タブ音声を16kHzで取得） ──WebSocket──▶ server.py
    ▲                                              │ Silero VAD（発話区間だけ処理）
-   │                                              │ faster-whisper distil-large-v3.5（英語認識・GPU）
+   │                                              │ Parakeet TDT 0.6B v3（英語認識・GPU、別プロセス）
+   │                                              │ Cohere Transcribe 2（確定した文を聞き直して上書き・GPU、別プロセス）
    └────────── 字幕(JSON) ◀───────────────────────┘ PLaMo 3 Translate 2B（英→日 翻訳・GPU）
                                                     LFM2-2.6B（目次。1〜2分に1回だけ別プロセスで起動）
 ```
 （Windows アプリの場合は、左側がブラウザではなくアプリになり、Windows の再生音を直接取得します。
 拡張機能を使っている間は、拡張機能 → アプリ → server.py の順に、そのタブの音声だけが流れます）
 
+- 確定した文は、その区間の音声を Cohere Transcribe 2 でもう一度聞き直し、違っていれば英語と訳を同じ行に上書きします（確定から0.3〜0.5秒ほど）。
+  行の区切りは Parakeet の単語の時刻で決めます（Cohere の時刻は長い音声でずれるため使いません）。否定語を落とすような上書きは採りません。
 - 話している間は約0.8秒ごとに認識し直し、**文が終わって安定したら**その文を丸ごと翻訳して確定します（文の途中で切って訳すと日本語が崩れるため）。
   文が終わっていないところで間が空いたときは、息継ぎとみなして1.8秒まで続きを待ちます（終わった文なら0.7秒で確定）。
 - 画面を埋めるだけの行は出しません: 音楽や効果音を聞き違えた「Thank you.」「Bye.」だけの行、8秒以内に繰り返された3語以下の同じ行。
@@ -223,6 +232,8 @@ GPU を2つ（NVIDIA と内蔵）持ち、表示倍率が 250% の PC で測っ�
 | --- | --- | --- |
 | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) / [CTranslate2](https://github.com/OpenNMT/CTranslate2) | 音声認識の実行 | MIT |
 | [distil-large-v3.5](https://huggingface.co/distil-whisper/distil-large-v3.5) | 音声認識モデル | MIT |
+| [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) / [NeMo](https://github.com/NVIDIA/NeMo) | 音声認識モデル（`--asr parakeet-tdt`） | CC-BY-4.0 / Apache 2.0 |
+| [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) / [Transformers](https://github.com/huggingface/transformers) | 確定文の聞き直し（`--refine cohere`） | Apache 2.0 |
 | [Silero VAD](https://github.com/snakers4/silero-vad)（faster-whisper に同梱） | 発話区間の検出 | MIT |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) / [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) | 翻訳モデルと目次用モデルの実行 | MIT |
 | [PLaMo 3 Translate 2B](https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF) | 翻訳モデル（既定） | PLaMo Community License |

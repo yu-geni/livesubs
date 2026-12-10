@@ -78,6 +78,9 @@ pub struct SubMsg {
     pub asr: String,
     pub mt: String,
     pub device: String,
+    /// A line already shown, sent again with better text (joined with its continuation, or heard
+    /// again by the engine's refining model). Same id as the line it replaces.
+    pub revised: bool,
 }
 
 impl Default for SubMsg {
@@ -96,6 +99,7 @@ impl Default for SubMsg {
             asr: String::new(),
             mt: String::new(),
             device: String::new(),
+            revised: false,
         }
     }
 }
@@ -1183,6 +1187,7 @@ pub fn parse(json: &str) -> Option<SubMsg> {
     m.id = num_of(&d, "id", -1);
     m.seg = num_of(&d, "seg", -1);
     m.lag_ms = num_of(&d, "lag_ms", -1);
+    m.revised = matches!(get(&d, "revised"), Some(Val::B(true)));
     Some(m)
 }
 

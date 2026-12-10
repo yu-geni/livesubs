@@ -36,8 +36,9 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 class StubEngine:
     """What Session uses of an Engine: two models that answer instantly."""
 
-    def __init__(self, cfg: Config, spans=None, words=None):
+    def __init__(self, cfg: Config, spans=None, words=None, refine=None):
         self.cfg = cfg
+        self.refiner = refine  # the refining model: a function audio -> text, or None
         self.device = "cpu"
         self.topic_slot = threading.Semaphore(1)
         self.mt: list[str] = []  # every translate() call, in order
@@ -50,6 +51,9 @@ class StubEngine:
 
     def transcribe(self, audio, prompt):
         return self._words(audio, prompt)
+
+    def refine(self, audio):
+        return self.refiner(audio)
 
     def speech_spans(self, audio):
         return self._spans(audio)
@@ -330,6 +334,120 @@ def check_topics_asked_for() -> None:
 # --- 6. the incremental VAD sees what a full pass sees -----------------------------------------
 
 
+def W(word, start, end):
+    from asrremote import Word
+
+    return Word(word, start, end)
+
+
+def check_fillers() -> None:
+    """uh/um go; what they carried (a full stop, a capital) is kept."""
+    words = [W(" Um,", 0, .2), W(" maybe", .3, .5), W(" not", .5, .6), W(" because", .6, .8), W(" I", .8, .9), W(" drive,", .9, 1.1),
+             W(" uh.", 1.2, 1.3), W(" Uh,", 1.5, 1.6), W(" yes.", 1.7, 1.9), W(" Hmm.", 2.0, 2.2)]
+    got = pipeline._text(pipeline.drop_fillers(words))
+    check("fillers are dropped", got == "Maybe not because I drive. Yes. Hmm.", f"({got})")
+    got = pipeline.drop_fillers_text("I, um, I think so")
+    check("...from plain text too", got == "I, I think so", f"({got})")
+
+
+def check_forced_cut() -> None:
+    """A line cut for length ends at a break in the speech, not on "the"."""
+    text = "I remember my mom took one of my siblings to like a concert this guy James Blunt and she didn't know that he says bad words in his songs I guess she only heard the radio version"
+    words, t = [], 0.0
+    for w in text.split():
+        gap = 0.45 if w == "concert" else (0.25 if w == "songs" else 0.05)
+        words.append(W(" " + w, t, t + 0.3))
+        t += 0.3 + gap
+    dur = t + 0.2
+    settled = [i for i, w in enumerate(words) if w.end <= dur - 0.8]
+    i = Session._forced_cut(words, settled, dur)
+    check("the cut is at the longest break", words[i].word.strip() == "concert", f"(ends on {words[i].word!r})")
+    words2 = [W(" " + w, k * 0.35, k * 0.35 + 0.3) for k, w in enumerate("so then we went to the store and then the guy at the door said no".split())]
+    dur2 = len(words2) * 0.35 + 0.2
+    i = Session._forced_cut(words2, list(range(len(words2) - 2)), dur2)
+    check("with no breaks it does not end on a function word", pipeline._bare(words2[i].word) not in pipeline.DANGLING, f"(ends on {words2[i].word!r})")
+
+
+def check_merge() -> None:
+    """A short piece that carries on an unfinished line is joined to it under that line's id."""
+    eng = StubEngine(Config())
+    s, out = session(eng)
+    now = time.monotonic()
+
+    def line(prev, en, start, seg):
+        out.clear()
+        s._last_final, s.seg_id = prev, seg
+        s._finalize(en, None, start + 0.5, None, start)
+        return [ev for ev in out if ev["type"] == "final"]
+
+    fin = line((6, "I love when I sometimes like have sassy", None, now - 1.0), "Gestures.", now, 7)
+    check("an unfinished line takes its ending", fin and fin[-1]["id"] == 6 and fin[-1]["en"] == "I love when I sometimes like have sassy Gestures."
+          and fin[-1].get("revised"), str(fin))
+    check("...and the piece takes no new id", s.seg_id == 7, f"({s.seg_id})")
+    fin = line((7, "That's all I remember.", None, now - 0.5), "When I was a kid?", now, 8)
+    check("a sentence after a finished line stays its own", fin and fin[-1]["id"] == 8 and not fin[-1].get("revised"), str(fin))
+    fin = line((8, "I don't know.", None, now - 0.3), "to stay.", now, 9)
+    check("...even a lower-case scrap (lyrics, mostly)", fin and fin[-1]["id"] == 9, str(fin))
+    fin = line((9, "na na na I", None, now - pipeline.MERGE_GAP - 1.5), "don't remember it being like this.", now, 10)
+    check("a piece that starts long after the line ended stays its own", fin and fin[-1]["id"] == 10, str(fin))
+    s._noise_since = True
+    fin = line((10, "and then the", None, now - 0.5), "radio version.", now, 11)
+    check("...and so does one with music in between", fin and fin[-1]["id"] == 11, str(fin))
+    check("stutters are said once to the translator", pipeline.collapse_repeats("I I play, James James Blunt, that that") == "I play, James Blunt, that that",
+          pipeline.collapse_repeats("I I play, James James Blunt, that that"))
+
+
+def check_refine() -> None:
+    """A committed line is heard again and rewritten under its own id; a stale rewrite is dropped."""
+    heard: list[int] = []
+
+    def refine(audio):
+        heard.append(len(audio))
+        time.sleep(0.05)
+        return "I haven't heard it in 20 years."
+
+    eng = StubEngine(Config(), refine=refine)
+    s, out = session(eng)
+    audio = np.zeros(SR, dtype=np.float32)
+    s._finalize("Heard it in 20 years.", None, time.monotonic(), audio)
+    time.sleep(0.4)
+    fin = [ev for ev in out if ev["type"] == "final"]
+    check("the line is shown at once, then rewritten", len(fin) == 2 and fin[0]["en"] == "Heard it in 20 years." and fin[1]["id"] == fin[0]["id"]
+          and fin[1]["en"] == "I haven't heard it in 20 years." and fin[1]["ja"] == "<I haven't heard it in 20 years.>" and fin[1].get("revised"), str(fin))
+    out.clear()
+    eng.refiner = lambda a: (time.sleep(0.2), "That's how it works")[1]
+    s._finalize("That's how this works", None, time.monotonic(), audio)
+    time.sleep(0.05)
+    s._finalize("okay.", None, time.monotonic(), audio)  # joins the line while its rewrite is under way
+    time.sleep(0.8)
+    fin = [ev for ev in out if ev["type"] == "final"]
+    got = [(ev["en"], bool(ev.get("revised"))) for ev in fin]
+    check("a rewrite of a line that has changed since is dropped", got[:2] == [("That's how this works", False), ("That's how this works okay.", True)], str(got))
+    out.clear()
+    eng.refiner = lambda a: "Thanks for watching, see you next time, bye bye everyone, take care."
+    s.seg_id += 5
+    s._last_final = None
+    s._finalize("Okay.", None, time.monotonic(), audio)
+    time.sleep(0.3)
+    fin = [ev for ev in out if ev["type"] == "final"]
+    check("a rewrite that is far longer than the line is not taken", len(fin) == 1, str(fin))
+    out.clear()
+    eng.refiner = lambda a: "I know."
+    s.seg_id += 5
+    s._last_final = None
+    s._finalize("I don't know.", None, time.monotonic(), audio)
+    time.sleep(0.3)
+    fin = [ev for ev in out if ev["type"] == "final"]
+    check("a rewrite that drops a \"not\" is not taken", len(fin) == 1, str(fin))
+    check("...but one that adds what the live model missed at the start is",
+          pipeline._plausible("Heard it in 20 years.", "I haven't heard it in 20 years."))
+    check("...and so is one that heard the word differently",
+          pipeline._plausible("I don't want to do original music.", "I even want to do original music."))
+    plain = StubEngine(Config())
+    s2, out2 = session(plain)
+    check("without a refining model no audio is kept", s2._audio_upto(SR) is None)
+
+
 def check_vad(pcm_path: Path) -> None:
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
@@ -406,6 +524,10 @@ def main() -> None:
     check_noise_escape()
     check_topic_slot()
     check_topics_asked_for()
+    check_fillers()
+    check_forced_cut()
+    check_merge()
+    check_refine()
     if args.vad:
         check_vad(Path(args.vad))
 

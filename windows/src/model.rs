@@ -100,7 +100,9 @@ impl Model {
         if id < self.min_id { return false; }
         self.max_id = self.max_id.max(id);
         if lag_ms >= 0 { self.last_lag_ms = lag_ms; }
-        self.drop_interim();
+        // A rewrite of an earlier line arrives while the next one is being spoken: that one stays.
+        let interim_id = self.interim.and_then(|u| self.items.iter().find(|i| i.uid == u).map(|i| i.id));
+        if interim_id.map_or(true, |iid| iid <= id) { self.drop_interim(); }
         let conn = self.conn;
         match self.items.iter_mut().find(|i| i.conn == conn && i.id == id) {
             Some(item) => { item.ja = ja.into(); item.en = en.into(); item.dim = false; }
