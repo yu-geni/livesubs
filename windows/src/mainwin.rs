@@ -18,7 +18,7 @@ use crate::{app::Cmd, core::Settings, model::Model};
 // Measures at 100% scaling, as in the C# MainWindow.
 const SIDE_MIN: f32 = 260.0; // the sidebar can be dragged wider or narrower, not below this
 const TRANS_MIN: f32 = 340.0; // and the transcript keeps at least this much
-const SPLIT_GRIP: f32 = 4.0; // half the width of the band the sidebar's edge is dragged by
+const SPLIT_GRIP: f32 = 4.0; // half the width of the band, inside the sidebar, its edge is dragged by
 const METER_W: f32 = 268.0;
 const SB_W: f32 = 12.0; // the dark scroll bar
 const TOPICS_MIN: f32 = 110.0;
@@ -1176,7 +1176,8 @@ impl MainWin {
 
     fn near_split(&self, fx: f32) -> bool {
         let x0 = self.r_trans.right;
-        x0 > 0.0 && fx >= x0 - self.px(SPLIT_GRIP) + 1.0 && fx < x0 + self.px(SPLIT_GRIP)
+        // on the sidebar's side only: the transcript's scroll bar runs right up to the edge
+        x0 > 0.0 && fx >= x0 && fx < x0 + self.px(2.0 * SPLIT_GRIP)
     }
 
     /// True while a drag is in progress, so the window knows to hold the mouse.
