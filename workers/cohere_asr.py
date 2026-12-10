@@ -2,11 +2,13 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #     "torch>=2.8",
+#     "torchaudio>=2.8",
 #     "transformers[torch,audio] @ git+https://github.com/huggingface/transformers",
 #     "numpy",
 # ]
 # [tool.uv.sources]
 # torch = { index = "pytorch-cu128" }
+# torchaudio = { index = "pytorch-cu128" }  # else PyPI's CUDA 13 build comes next to a cu128 torch
 # [[tool.uv.index]]
 # name = "pytorch-cu128"
 # url = "https://download.pytorch.org/whl/cu128"
