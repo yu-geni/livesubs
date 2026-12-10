@@ -99,7 +99,8 @@ impl Shared {
 
 #[derive(Clone, PartialEq)]
 pub enum Cmd { Pause, Source(String), JaSize(i32), EnSize(i32), Mode(usize), Bg(i32), ClickThrough, Topics, SaveHistory,
-               OpenHistory, OpenExtension, NewStream, ResetPosition, AlwaysOnTop, ShowMain, ShowOverlay, Quit }
+               OpenHistory, OpenExtension, NewStream, ResetPosition, AlwaysOnTop, ShowMain, ShowOverlay, Quit,
+               FoldSettings, SideWidth(i32), Restore }
 
 struct App {
     hwnd: HWND,
@@ -610,6 +611,9 @@ impl App {
             Cmd::ClickThrough => { self.s.click_through = !self.s.click_through; self.apply_click_through(); }
             Cmd::Topics => { self.s.topics = !self.s.topics; if let Some(e) = &self.engine { e.set_topics(self.s.topics); } }
             Cmd::SaveHistory => self.s.save_history = !self.s.save_history,
+            Cmd::FoldSettings => self.s.settings_open = !self.s.settings_open,
+            Cmd::Restore => { self.restore_previous(); self.redraw(); return; }
+            Cmd::SideWidth(v) => self.s.side_width = v as f64,
             Cmd::OpenHistory => {
                 let dir = history::folder();
                 let _ = std::fs::create_dir_all(&dir);
@@ -665,7 +669,12 @@ impl App {
                     if m.revised { history::line(&format!("（訂正）{}", m.ja), &m.en); } else { history::line(&m.ja, &m.en); }
                 }
             }
-            "topic" => { if self.model.on_topic(m.id, m.seg, &m.title, &m.summary) && keep { history::topic(&m.title, &m.summary); } }
+            "topic" => {
+                if self.model.on_topic(m.id, m.seg, &m.title, &m.summary) && keep {
+                    let hm = self.model.topics.iter().rev().find(|t| t.k == m.id).map(|t| t.time.clone()).unwrap_or_else(|| core::now().hm);
+                    history::topic(&hm, &m.title, &m.summary);
+                }
+            }
             "error" => { self.err_text = format!("サーバーエラー: {}", m.error); core::log(&format!("server error: {}", m.error)); }
             // once a minute: how much sound reached the engine and what became of it
             "stats" => core::log(&format!("engine: {}", m.summary)),
@@ -765,6 +774,28 @@ impl App {
         let hist = self.s.save_history;
         check!("履歴をファイルに保存", press!("履歴をファイルに保存") == Some(Cmd::SaveHistory) && self.s.save_history != hist);
         self.run(Cmd::SaveHistory);
+        self.redraw_main();
+        check!("a history file reads back", {
+            let text = "\u{feff}[10:00:01] こんにちは。\r\n           Hello.\r\n[10:00:05] 私は知らない\r\n           I know\r\n[10:00:07] 次の行\r\n           Next line\r\n[10:00:09] （訂正）私は知らない。\r\n           I don't know.\r\n\r\n■ 10:00 挨拶 ― 最初の挨拶\r\n\r\n[10:01:00] 二つ目\r\n";
+            let mut m = Model::new();
+            m.on_ready("asr", "mt", "cuda");
+            m.on_final(0, "今の行", "live", 1);
+            let n = m.restore(&crate::model::parse_history(text), "10:01まで");
+            n == 4 && m.items.len() == 6 && m.items[1].en == "I don't know." && m.items[5].ja == "今の行"
+                && m.topics.len() == 1 && m.topic_target(&m.topics[0]) == Some(0)
+                && m.on_final(0, "今の行・直し", "live!", 1) && m.items[0].ja == "こんにちは。"
+        });
+        check!("前回の字幕を読み込む is there", self.main.as_ref().unwrap().spot("前回の字幕を読み込む", 0.5).is_some());
+        let (set_h, topics_h) = { let m = self.main.as_ref().unwrap(); (m.settings_h(), m.topics_h()) };
+        check!("設定 folds away", press!("設定") == Some(Cmd::FoldSettings) && !self.s.settings_open && {
+            self.redraw_main();
+            let m = self.main.as_ref().unwrap();
+            m.settings_h() < set_h && m.topics_h() > topics_h && m.spot("常に最前面", 0.5).is_none() && m.spot("設定", 0.5).is_some()
+        });
+        check!("and opens again", press!("設定") == Some(Cmd::FoldSettings) && self.s.settings_open && {
+            self.redraw_main();
+            self.main.as_ref().unwrap().spot("常に最前面", 0.5).is_some()
+        });
         check!("保存先を開く", what!("保存先を開く") == Some(Cmd::OpenHistory));
         check!("the Chrome note opens the extension's folder", what!("Chrome のタブを 1 つだけ選ぶには（拡張機能）") == Some(Cmd::OpenExtension));
         // the two lists: what a click opens, and what the entries of that list do
@@ -933,6 +964,24 @@ impl App {
             let want = (s.ja_size + 2).clamp(16, 80);
             self.main.as_mut().unwrap().wheel(tx, ty, 120, true, model, s) == Act::Cmd(Cmd::JaSize(want))
         });
+        // the sidebar's edge is dragged to make the 目次 wider, and it stays clear of the transcript
+        check!("dragging the sidebar's edge makes it wider", {
+            let was = self.s.side_width;
+            let (x, y, w) = { let m = self.main.as_ref().unwrap(); (m.sidebar_left(), m.h / 2, m.w) };
+            let model = &self.model;
+            let m = self.main.as_mut().unwrap();
+            m.click(x, y, true, model);
+            let held = m.dragging() && m.on_split(x);
+            let a = m.mouse_move(x - m.px(60.0) as i32, y, model);
+            m.click(x - m.px(60.0) as i32, y, false, model);
+            let wider = matches!(a, Act::Cmd(Cmd::SideWidth(v)) if (v as f64) > was);
+            if let Act::Cmd(c) = a { self.run(c); }
+            self.redraw_main();
+            let m = self.main.as_ref().unwrap();
+            held && wider && m.sidebar_left() < x && (m.sidebar_left() as f32) >= m.px(340.0) - 1.0 && w == m.w
+        });
+        self.s.side_width = 380.0;
+        self.redraw_main();
         // the size of the window
         let hwnd = self.main.as_ref().unwrap().hwnd;
         let mut r = RECT::default();
@@ -944,7 +993,7 @@ impl App {
         let mut c = RECT::default();
         let _ = GetClientRect(hwnd, &mut c);
         check!("resizing lays the window out again",
-               m.w == c.right && m.h == c.bottom && m.sidebar_left() == c.right - m.px(300.0) as i32);
+               m.w == c.right && m.h == c.bottom && m.sidebar_left() == c.right - m.side_px() as i32);
         check!("5000 lines are kept", crate::model::MAX_ITEMS == 5000);
         // a new 遅延 text comes with every sentence: it must not lay the sidebar out again
         self.redraw_main();
@@ -1128,8 +1177,29 @@ impl App {
             if failed.is_empty() { String::new() } else { format!("; FAILED: {}", failed.join(" | ")) }));
     }
 
+    /// The newest history file not yet on show goes in above the transcript (after a crash, or
+    /// from the 設定 button: each press goes one file further back). False when there was none.
+    fn restore_previous(&mut self) -> bool {
+        let Some(path) = history::previous() else { core::log("restore: no earlier history file"); return false };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => { core::log(&format!("restore: {} unreadable: {e}", path.display())); return false; }
+        };
+        let saved = crate::model::parse_history(&text);
+        let last = saved.iter().rev().find_map(|s| match s { crate::model::Saved::Line(t, ..) => Some(t[..5].to_string()), _ => None });
+        // the file's name is its start, 2026-12-10_103000: the day goes in the marker line
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let day = stem.get(5..10).map(|d| d.replacen('-', "/", 1)).unwrap_or_default();
+        let n = self.model.restore(&saved, &format!("{day} {}まで", last.unwrap_or_default()).trim());
+        history::read_back(&path);
+        core::log(&format!("restore: {n} lines from {}", path.display()));
+        if let Some(m) = &mut self.main { m.show_newest(); m.key_dirty(); }
+        n > 0
+    }
+
     unsafe fn shutdown(&mut self) {
         let _ = KillTimer(self.hwnd, T_SAVE);
+        if self.test.is_none() { let _ = std::fs::remove_file(core::app_data().0.join("running")); }
         if let Some(m) = self.main.take() {
             let hwnd = m.hwnd;
             drop(m);
@@ -1550,9 +1620,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
         WM_SETCURSOR => {
-            if (lp.0 & 0xFFFF) as u32 == HTCLIENT as u32 && with(|a| a.main.as_ref().map(|m| m.is_hot()).unwrap_or(false)).unwrap_or(false) {
-                SetCursor(LoadCursorW(None, IDC_HAND).unwrap_or_default());
-                return LRESULT(1);
+            if (lp.0 & 0xFFFF) as u32 == HTCLIENT as u32 {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(hwnd, &mut p);
+                let (hot, split) = with(|a| a.main.as_ref().map(|m| (m.is_hot(), m.on_split(p.x))).unwrap_or((false, false))).unwrap_or((false, false));
+                if split { SetCursor(LoadCursorW(None, IDC_SIZEWE).unwrap_or_default()); return LRESULT(1); }
+                if hot { SetCursor(LoadCursorW(None, IDC_HAND).unwrap_or_default()); return LRESULT(1); }
             }
         }
         WM_TIMER if wp.0 == T_PULSE => { with(|a| a.pulse()); return LRESULT(0); }
@@ -1685,6 +1759,20 @@ pub unsafe fn run(test: Option<Test>) -> Result<()> {
     drop(eng);
     core::log(&format!("controller started: port {port}, distro {}, dir {}", cfg.distro, cfg.dir));
 
+    // A marker that is still there at the start means the last run never got to its end (a
+    // crash, a forced close): what it showed is read back from its history file.
+    if app.test.is_none() {
+        let marker = core::app_data().0.join("running");
+        let crashed = marker.exists();
+        let _ = std::fs::write(&marker, "1");
+        // only a file written to in the last 12 hours: an old one is another day's stream
+        let fresh = history::previous().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok()).map(|age| age.as_secs() < 12 * 3600).unwrap_or(false);
+        if crashed && app.s.save_history && fresh {
+            core::log("the last run did not end cleanly: reading its subtitles back");
+            app.restore_previous();
+        }
+    }
     app.apply_click_through();
     app.redraw();
     app.tray(true);

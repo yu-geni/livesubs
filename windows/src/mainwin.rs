@@ -16,7 +16,9 @@ use windows::{
 use crate::{app::Cmd, core::Settings, model::Model};
 
 // Measures at 100% scaling, as in the C# MainWindow.
-const SIDE_W: f32 = 300.0;
+const SIDE_MIN: f32 = 260.0; // the sidebar can be dragged wider or narrower, not below this
+const TRANS_MIN: f32 = 340.0; // and the transcript keeps at least this much
+const SPLIT_GRIP: f32 = 4.0; // half the width of the band, inside the sidebar, its edge is dragged by
 const METER_W: f32 = 268.0;
 const SB_W: f32 = 12.0; // the dark scroll bar
 const TOPICS_MIN: f32 = 110.0;
@@ -40,6 +42,8 @@ const THUMB: u32 = 0x3A4350;
 const JUMP: &str = "↓ 最新へ";
 const NO_TOPICS: &str = "話題が出るとここに並びます";
 const EXPANDER: &str = "透過モードの設定";
+const SETTINGS: &str = "設定";
+const RESTORE: &str = "前回の字幕を読み込む";
 
 /// What the sidebar's status block shows; the controller fills it in on every redraw.
 pub struct Status {
@@ -80,6 +84,7 @@ enum Kind {
     Cmb(Pick, bool),           // which list, usable
     Sep,
     Exp(bool),
+    Fold(bool), // the 設定 header, which folds the whole panel away
 }
 
 /// One laid-out control. `y` is in the panel it belongs to; the drawing adds the panel's top.
@@ -124,7 +129,7 @@ impl Scroll {
 
 /// Which slider or thumb the mouse is holding on to.
 #[derive(Clone, Copy, PartialEq)]
-enum Grab { None, Slider(u32), Transcript, Topics, Settings }
+enum Grab { None, Slider(u32), Transcript, Topics, Settings, Split }
 
 pub struct MainWin {
     pub hwnd: HWND,
@@ -154,6 +159,8 @@ pub struct MainWin {
     /// The label of the chosen sound source; the controller keeps it in step with the list.
     pub src_label: String,
     pub expanded: bool,
+    /// The sidebar's width at 100% scaling and whether its 設定 panel is open, from the settings.
+    side: f32, open: bool,
     pub shown: usize,
     pub rows_built: u64,
 }
@@ -215,7 +222,7 @@ impl MainWin {
             r_trans: rc(0.0, 0.0, 0.0, 0.0), r_topics: rc(0.0, 0.0, 0.0, 0.0), r_set: rc(0.0, 0.0, 0.0, 0.0),
             r_jump: rc(0.0, 0.0, 0.0, 0.0), r_head: rc(0.0, 0.0, 0.0, 0.0),
             tr: Scroll::new(), tp: Scroll::new(), hover: 0, pressed: 0, grab: Grab::None, full: true,
-            src_label: String::new(), expanded: false, shown: 0, rows_built: 0,
+            src_label: String::new(), expanded: false, side: 380.0, open: true, shown: 0, rows_built: 0,
         })
     }
 
@@ -252,6 +259,14 @@ impl MainWin {
     }
 
     pub fn px(&self, v: f32) -> f32 { (v * self.scale).round() }
+
+    /// The sidebar's width in pixels: the one the settings ask for, kept between its least
+    /// width and what leaves the transcript its own.
+    pub fn side_px(&self) -> f32 {
+        let w = self.w as f32;
+        let hi = (w - self.px(TRANS_MIN)).max(self.px(SIDE_MIN));
+        self.px(self.side).clamp(self.px(SIDE_MIN), hi).min(w)
+    }
 
     /// The window's picture as it was last composed: BGRA, top row first.
     pub fn pixels(&self) -> &[u8] {
@@ -345,12 +360,12 @@ impl MainWin {
         let sc = self.scale;
         let px = move |v: f32| (v * sc).round();
         let w = self.w as f32;
-        let side_w = px(SIDE_W);
+        let side_w = self.side_px();
         let x0 = (w - side_w).max(0.0);
         let (ml, mt, mr) = (px(13.0), px(12.0), px(12.0));
         let lx = x0 + ml;
         let inner = (side_w - ml - mr).max(10.0);
-        let key = format!("{}x{}/{:.3}/{}/{}/{}/{}", self.w, self.h, self.scale, st.dot, st.text, st.lag, st.models);
+        let key = format!("{}x{}/{:.3}/{}/{}/{}/{}/{}", self.w, self.h, self.scale, side_w, st.dot, st.text, st.lag, st.models);
         if key == self.head_key { return Ok(false); }
 
         // status block (StackPanel margin 13,12,12,8)
@@ -386,8 +401,8 @@ impl MainWin {
         let head_changed = self.build_head(st)?;
         // The status texts are not in this key: of them only the height matters here, and the
         // 遅延 changes with every sentence, which would lay the whole sidebar out again.
-        let key = format!("{}x{}/{:.3}/{}/{}/{}/{}{}{}{}{}{}/{}/{}/{}/{}/{}/{}",
-            self.w, self.h, self.scale, s.ja_size, s.en_size, s.text_mode(), s.always_on_top as u8, s.topics as u8,
+        let key = format!("{}x{}/{:.3}/{}/{}/{}/{}/{}/{}{}{}{}{}{}/{}/{}/{}/{}/{}/{}",
+            self.w, self.h, self.scale, self.side_px(), self.open as u8, s.ja_size, s.en_size, s.text_mode(), s.always_on_top as u8, s.topics as u8,
             s.save_history as u8, s.click_through as u8, self.expanded as u8, st.paused as u8, s.bg_percent,
             self.src_label, st.tab, self.head_bottom,
             model.topics.len(), model.topics_rev);
@@ -396,7 +411,7 @@ impl MainWin {
         let sc = self.scale;
         let px = move |v: f32| (v * sc).round();
         let (w, h) = (self.w as f32, self.h as f32);
-        let side_w = px(SIDE_W);
+        let side_w = self.side_px();
         let x0 = (w - side_w).max(0.0);
         let (ml, mr) = (px(13.0), px(12.0));
         let lx = x0 + ml;
@@ -495,7 +510,19 @@ impl MainWin {
             }};
         }
 
-        cap!("設定", 11.0, DIM, 2.0);
+        {
+            // the header folds the panel away; folded, it is all there is of it
+            let (l, hh) = self.lay(SETTINGS, false, 11.0, w - px(24.0))?;
+            id += 1;
+            let hh = hh.max(px(18.0));
+            rows.push(Row { id, y, h: hh, x: lx, w, text: SETTINGS.into(), lay: Some(l), kind: Kind::Fold(self.open) });
+            y += hh;
+        }
+        if !self.open {
+            self.sets = rows;
+            return Ok(y + px(6.0));
+        }
+        y += px(6.0);
         cap!(&format!("文字サイズ（日本語） {}", s.ja_size), 11.0, DIM, 2.0);
         slider!(s.ja_size, 16, 80, Slide::Ja);
         cap!(&format!("文字サイズ（英語） {}", s.en_size), 11.0, DIM, 2.0);
@@ -511,6 +538,18 @@ impl MainWin {
             let bw = MainWin::text_w(&l) + px(20.0);
             id += 1;
             rows.push(Row { id, y, h: hh + px(12.0), x: lx, w: bw, text: "保存先を開く".into(), lay: Some(l), kind: Kind::Btn(Cmd::OpenHistory) });
+            // beside it: the last run's subtitles back above the transcript (one file further
+            // back with every press)
+            let (l2, _) = self.lay(RESTORE, false, 12.0, w)?;
+            let bw2 = MainWin::text_w(&l2) + px(20.0);
+            let x2 = lx + bw + px(8.0);
+            id += 1;
+            if x2 + bw2 <= lx + w {
+                rows.push(Row { id, y, h: hh + px(12.0), x: x2, w: bw2, text: RESTORE.into(), lay: Some(l2), kind: Kind::Btn(Cmd::Restore) });
+            } else {
+                y += hh + px(12.0) + px(6.0);
+                rows.push(Row { id, y, h: hh + px(12.0), x: lx, w: bw2, text: RESTORE.into(), lay: Some(l2), kind: Kind::Btn(Cmd::Restore) });
+            }
             y += hh + px(12.0) + px(8.0);
         }
         cap!("音声の取得元", 11.0, DIM, 2.0);
@@ -568,6 +607,7 @@ impl MainWin {
     }
 
     pub unsafe fn compose(&mut self, model: &Model, s: &Settings, st: &Status) -> Result<Dirty> {
+        (self.side, self.open) = (s.side_width as f32, s.settings_open);
         let head = self.build(model, s, st)?;
         let full = self.full;
         self.full = false;
@@ -689,7 +729,7 @@ impl MainWin {
                     self.chevron(x + w - self.px(11.0), y + h / 2.0 - self.px(1.0), self.px(3.5), if *on { DIM } else { LINE });
                 }
                 Kind::Sep => self.fill(rc(x, y, x + w, y + h), LINE),
-                Kind::Exp(open) => {
+                Kind::Exp(open) | Kind::Fold(open) => {
                     let d = self.px(16.0);
                     let cy = y + h / 2.0;
                     self.brush.SetColor(&rgba(BTN_BORDER, 1.0));
@@ -953,6 +993,7 @@ impl MainWin {
         let r = self.r_set;
         if r.bottom - r.top <= 0.0 { return Ok(()); }
         self.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+        self.fill(rc(r.left + self.px(13.0), r.top, r.right - self.px(12.0), r.top + 1.0), LINE); // where the 目次 end
         self.draw_rows(&self.sets, r.top - self.set_off)?;
         if let Some((ty, th)) = self.settings_thumb() {
             let w = self.px(SB_W);
@@ -993,6 +1034,7 @@ impl MainWin {
                     Kind::Chk(_, c) => Act::Cmd(c.clone()),
                     Kind::Note(_, _) => Act::Cmd(Cmd::OpenExtension),
                     Kind::Exp(_) => { self.expanded = !self.expanded; self.key.clear(); Act::Redraw }
+                    Kind::Fold(_) => Act::Cmd(Cmd::FoldSettings),
                     Kind::Cmb(p, on) => {
                         if !*on { Act::Redraw } else {
                             Act::Menu(*p, RECT { left: r.x as i32, top: (top + r.y) as i32, right: (r.x + r.w) as i32, bottom: (top + r.y + r.h) as i32 })
@@ -1004,6 +1046,11 @@ impl MainWin {
             return Act::Redraw;
         }
 
+        // the sidebar's left edge is dragged to make it wider or narrower
+        if self.near_split(fx) {
+            self.grab = Grab::Split;
+            return Act::None;
+        }
         // the "↓ 最新へ" button sits over the transcript
         if !self.tr.follow && inside(&self.r_jump, fx, fy) {
             self.tr.follow = true;
@@ -1081,8 +1128,16 @@ impl MainWin {
                 return Act::Redraw;
             }
             Grab::Settings => { self.scroll_settings(fy); return Act::Redraw; }
+            Grab::Split => {
+                let want = ((self.w as f32 - fx) / self.scale).round();
+                let hi = ((self.w as f32 / self.scale) - TRANS_MIN).max(SIDE_MIN);
+                let v = want.clamp(SIDE_MIN, hi) as i32;
+                if v == self.side as i32 { return Act::None; }
+                return Act::Cmd(Cmd::SideWidth(v));
+            }
             Grab::None => {}
         }
+
         let mut over = 0u32;
         for r in self.btns.iter() { if r.hit(0.0, fx, fy) { over = r.id; } }
         if inside(&self.r_set, fx, fy) {
@@ -1112,6 +1167,17 @@ impl MainWin {
         (self.hover, self.pressed) = (0, 0);
         self.full = true;
         Act::Redraw
+    }
+
+    /// Is the pointer at `x` on the sidebar's edge (or dragging it), where the resize cursor belongs?
+    pub fn on_split(&self, x: i32) -> bool {
+        self.grab == Grab::Split || (self.grab == Grab::None && self.near_split(x as f32))
+    }
+
+    fn near_split(&self, fx: f32) -> bool {
+        let x0 = self.r_trans.right;
+        // on the sidebar's side only: the transcript's scroll bar runs right up to the edge
+        x0 > 0.0 && fx >= x0 && fx < x0 + self.px(2.0 * SPLIT_GRIP)
     }
 
     /// True while a drag is in progress, so the window knows to hold the mouse.
@@ -1336,6 +1402,12 @@ impl MainWin {
     }
 
     pub fn sidebar_left(&self) -> i32 { self.r_trans.right as i32 }
+
+    /// The 設定 panel's height on the screen, for the checks.
+    pub fn settings_h(&self) -> f32 { self.set_h }
+
+    /// The 目次 list's height on the screen, for the checks.
+    pub fn topics_h(&self) -> f32 { self.r_topics.bottom - self.r_topics.top }
 }
 
 impl Drop for MainWin {
