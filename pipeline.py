@@ -279,7 +279,12 @@ class Engine:
         t0 = time.monotonic()
         if self.asr_name in REMOTE_MODELS:
             # The worker loads its model in its own process while the translator loads here.
-            self.remote = Worker(self.asr_name, self._python_for(self.asr_name), wait=False)
+            try:
+                self.remote = Worker(self.asr_name, self._python_for(self.asr_name), wait=False)
+            except OSError as e:  # the interpreter (or uv) is not there at all
+                log.warning("the %s worker could not be started (%s): using faster-whisper instead", self.asr_name, e)
+                self.asr_name = "distil-large-v3.5" if device == "cuda" else "distil-small.en"
+                converted = self._load_whisper(device, compute, WhisperModel)
         else:
             converted = self._load_whisper(device, compute, WhisperModel)
         self._load_mt(device)
@@ -305,8 +310,12 @@ class Engine:
         if refine and refine != cfg.asr_model and REMOTE_MODELS.get(refine, ("", ""))[1].split("/")[-1] != self.asr_name:
             # Loaded after the engine is ready, so subtitles start without waiting for it: lines
             # are rewritten from the moment it is ready (Engine.refine skips them until then).
-            self.refiner = Worker(refine, self._python_for(refine), wait=False)
-            threading.Thread(target=self._refiner_ready, daemon=True).start()
+            try:
+                self.refiner = Worker(refine, self._python_for(refine), wait=False)
+                threading.Thread(target=self._refiner_ready, daemon=True).start()
+            except OSError as e:  # the interpreter (or uv) is not there: lines are simply not rewritten
+                log.warning("the %s worker could not be started (%s): lines will not be rewritten", refine, e)
+                self.refiner = None
 
         if cfg.topics:
             threading.Thread(target=topics.prefetch, daemon=True).start()

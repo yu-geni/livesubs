@@ -5,10 +5,12 @@
 #     "transformers[torch,audio] @ git+https://github.com/huggingface/transformers",
 #     "numpy",
 # ]
-# [tool.uv]
-# index-strategy = "unsafe-best-match"
+# [tool.uv.sources]
+# torch = { index = "pytorch-cu128" }
 # [[tool.uv.index]]
+# name = "pytorch-cu128"
 # url = "https://download.pytorch.org/whl/cu128"
+# explicit = true
 # ///
 """Speech worker for Cohere Transcribe 2: the most accurate English text, for committed lines.
 
