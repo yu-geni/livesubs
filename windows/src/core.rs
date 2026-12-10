@@ -126,6 +126,8 @@ pub struct Settings {
     pub click_through: bool, pub left: f64, pub top: f64, pub width: f64, pub height: f64, pub seen_subtitle: bool,
     pub always_on_top: bool, pub overlay_mode: bool, pub main_left: f64, pub main_top: f64, pub main_width: f64,
     pub main_height: f64, pub topics: bool, pub save_history: bool, pub capture_app: String,
+    /// The normal window's sidebar: its width (pixels at 100% scaling) and whether its 設定 panel is open.
+    pub side_width: f64, pub settings_open: bool,
 }
 
 impl Default for Settings {
@@ -135,6 +137,7 @@ impl Default for Settings {
             left: f64::NAN, top: f64::NAN, width: 900.0, height: 170.0, seen_subtitle: false, always_on_top: false,
             overlay_mode: false, main_left: f64::NAN, main_top: f64::NAN, main_width: 1100.0, main_height: 700.0,
             topics: true, save_history: true, capture_app: String::new(),
+            side_width: 380.0, settings_open: true,
         }
     }
 }
@@ -177,6 +180,9 @@ impl Settings {
         s.topics = flag("topics", s.topics);
         s.save_history = flag("savehistory", s.save_history);
         s.capture_app = kv.get("captureapp").cloned().unwrap_or_default();
+        s.side_width = dbl("sidewidth", s.side_width);
+        s.settings_open = flag("settingsopen", s.settings_open);
+        if !(200.0..=3000.0).contains(&s.side_width) { s.side_width = 380.0; }
         if !(640.0..=8000.0).contains(&s.main_width) { s.main_width = 1100.0; }
         if !(420.0..=4000.0).contains(&s.main_height) { s.main_height = 700.0; }
         if !(240.0..=8000.0).contains(&s.width) { s.width = 900.0; }
@@ -193,11 +199,11 @@ impl Settings {
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         let b = |v: bool| if v { "1" } else { "0" };
         let text = format!(
-            "\u{feff}jaSize={}\r\nenSize={}\r\nshowEnglish={}\r\nshowJapanese={}\r\nbgPercent={}\r\nclickThrough={}\r\nleft={}\r\ntop={}\r\nwidth={}\r\nheight={}\r\nseenSubtitle={}\r\nalwaysOnTop={}\r\noverlayMode={}\r\nmainLeft={}\r\nmainTop={}\r\nmainWidth={}\r\nmainHeight={}\r\ntopics={}\r\nsaveHistory={}\r\ncaptureApp={}\r\n",
+            "\u{feff}jaSize={}\r\nenSize={}\r\nshowEnglish={}\r\nshowJapanese={}\r\nbgPercent={}\r\nclickThrough={}\r\nleft={}\r\ntop={}\r\nwidth={}\r\nheight={}\r\nseenSubtitle={}\r\nalwaysOnTop={}\r\noverlayMode={}\r\nmainLeft={}\r\nmainTop={}\r\nmainWidth={}\r\nmainHeight={}\r\ntopics={}\r\nsaveHistory={}\r\ncaptureApp={}\r\nsideWidth={}\r\nsettingsOpen={}\r\n",
             self.ja_size, self.en_size, b(self.show_english), b(self.show_japanese), self.bg_percent, b(self.click_through),
             num(self.left), num(self.top), num(self.width), num(self.height), b(self.seen_subtitle), b(self.always_on_top),
             b(self.overlay_mode), num(self.main_left), num(self.main_top), num(self.main_width), num(self.main_height),
-            b(self.topics), b(self.save_history), self.capture_app);
+            b(self.topics), b(self.save_history), self.capture_app, num(self.side_width), b(self.settings_open));
         let tmp = path.with_extension("ini.new");
         match fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path)) {
             Ok(()) => Ok(()),
