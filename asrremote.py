@@ -48,7 +48,7 @@ class Word:
 class Worker:
     """One model in a child process. Calls are serialized by the caller (or by its own lock)."""
 
-    def __init__(self, key: str, python: str = ""):
+    def __init__(self, key: str, python: str = "", wait: bool = True):
         script, self.model_id = REMOTE_MODELS[key]
         self.key, self.name = key, self.model_id.split("/")[-1]
         path = str(WORKERS / script)
@@ -59,26 +59,43 @@ class Worker:
             self.cmd = [uv, "run", "--quiet", "--script", path, self.model_id]
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
-        self._start()
+        self.ready = False  # the model is loaded and has answered its first request
+        self._launch()
+        if wait:
+            self.wait_ready()
 
-    def _start(self) -> None:
+    def _launch(self) -> None:
+        """Start the process; it loads its model while the caller goes on (see wait_ready)."""
         log.info("starting the %s worker (the first start sets up its environment and can take minutes)", self.key)
+        self.ready = False
         self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None)
+
+    def wait_ready(self) -> None:
+        """Block until the model is loaded. Raises if the worker could not start."""
+        with self.lock:
+            self._await_ready()
+
+    def _await_ready(self) -> None:
+        """(Under self.lock.) Read the worker's "ready" line, starting the worker if it is gone."""
+        if self.ready and self.proc is not None and self.proc.poll() is None:
+            return
+        if self.proc is None or self.proc.poll() is not None:
+            self._launch()
         line = self.proc.stdout.readline()
         try:
-            ready = json.loads(line)["ready"]
+            name = json.loads(line)["ready"]
         except Exception:
             self.close()
             raise RuntimeError(f"the {self.key} worker did not start (see the log above): {line[:200]!r}")
-        log.info("worker %s ready", ready)
+        self.ready = True
+        log.info("worker %s ready", name)
 
     def transcribe(self, audio: np.ndarray) -> tuple[str, list[Word]]:
         """(text, words); the words carry a leading space like faster-whisper's."""
         with self.lock:
             for attempt in (1, 2):
                 try:
-                    if self.proc is None or self.proc.poll() is not None:
-                        self._start()
+                    self._await_ready()
                     a = np.ascontiguousarray(audio, dtype="<f4")
                     self.proc.stdin.write(struct.pack("<I", len(a)) + a.tobytes())
                     self.proc.stdin.flush()
@@ -99,6 +116,7 @@ class Worker:
 
     def close(self) -> None:
         proc, self.proc = self.proc, None
+        self.ready = False
         if proc is None:
             return
         try:

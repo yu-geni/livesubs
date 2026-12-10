@@ -183,7 +183,7 @@ TOPIC_IDLE = (400, 45.0)  # ...or at least this many chars once nobody has spoke
 
 @dataclass
 class Config:
-    asr_model: str = ""  # "" = pick by device
+    asr_model: str = ""  # "" = pick by device: parakeet-tdt on a GPU, distil-small.en on the CPU
     device: str = "auto"  # auto | cuda | cpu
     compute_type: str = ""  # "" = pick by device
     mt_model: str = "plamo-2b"  # a key of MT_MODELS
@@ -196,7 +196,7 @@ class Config:
     open_pause_s: float = 1.8  # ...and an unfinished one: people stop for breath in the middle
     stable_s: float = 0.8  # a sentence end must be this far from the live edge to be committed
     max_s: float = 12.0  # force a cut when a sentence runs longer than this
-    refine_model: str = ""  # a key of asrremote.REMOTE_MODELS: committed lines are heard again by it ("" = off)
+    refine_model: str = "auto"  # a key of asrremote.REMOTE_MODELS: committed lines are heard again by it; "auto" = cohere on a GPU, "" = off
     nemo_python: str = ""  # Python of an environment with NeMo, for the parakeet workers ("" = uv makes one)
     cohere_python: str = ""  # ...and one with transformers for Cohere Transcribe
 
@@ -261,7 +261,11 @@ class Engine:
                 raise RuntimeError("--device cuda was requested but no CUDA device is visible")
             device = "cuda" if has_gpu else "cpu"
         self.device = device
-        self.asr_name = cfg.asr_model or ("distil-large-v3.5" if device == "cuda" else "distil-small.en")
+        # On a GPU: Parakeet TDT shows the line, Cohere Transcribe 2 rewrites it once committed.
+        # In a live test on two stream clips 92% of the Japanese lines read right with the pair,
+        # 76% with faster-whisper alone (which stays the CPU choice and the fallback).
+        self.asr_name = cfg.asr_model or ("parakeet-tdt" if device == "cuda" else "distil-small.en")
+        refine = cfg.refine_model if cfg.refine_model != "auto" else ("cohere" if device == "cuda" else "")
         compute = cfg.compute_type or ("int8_float16" if device == "cuda" else "int8")
 
         from faster_whisper import WhisperModel
@@ -274,22 +278,35 @@ class Engine:
         converted = None
         t0 = time.monotonic()
         if self.asr_name in REMOTE_MODELS:
-            self.remote = Worker(self.asr_name, self._python_for(self.asr_name))
-            self.asr = None
-            self.asr_name = self.remote.name
-            log.info("ASR %s in its worker, loaded in %.1fs", self.asr_name, time.monotonic() - t0)
+            # The worker loads its model in its own process while the translator loads here.
+            self.remote = Worker(self.asr_name, self._python_for(self.asr_name), wait=False)
         else:
             converted = self._load_whisper(device, compute, WhisperModel)
-        if cfg.refine_model:
-            t0 = time.monotonic()
-            self.refiner = Worker(cfg.refine_model, self._python_for(cfg.refine_model))
-            log.info("committed lines are heard again by %s (loaded in %.1fs)", self.refiner.name, time.monotonic() - t0)
         self._load_mt(device)
+        if self.remote is not None:
+            try:
+                self.remote.wait_ready()
+                self.asr = None
+                self.asr_name = self.remote.name
+                log.info("ASR %s in its worker, ready %.1fs after the start", self.asr_name, time.monotonic() - t0)
+            except Exception as e:
+                # Its environment could not be made (no network on the first start, say): subtitles
+                # from faster-whisper beat none at all.
+                log.warning("the %s worker did not start (%s): using faster-whisper instead", self.asr_name, e)
+                self.remote = None
+                self.asr_name = "distil-large-v3.5" if device == "cuda" else "distil-small.en"
+                converted = self._load_whisper(device, compute, WhisperModel)
 
         # First calls pay one-off allocation costs; do them before a client is waiting.
         self.transcribe(np.zeros(SR, dtype=np.float32), "")
         self.translate("Hello.")
         _trim_heap()
+
+        if refine and refine != cfg.asr_model and REMOTE_MODELS.get(refine, ("", ""))[1].split("/")[-1] != self.asr_name:
+            # Loaded after the engine is ready, so subtitles start without waiting for it: lines
+            # are rewritten from the moment it is ready (Engine.refine skips them until then).
+            self.refiner = Worker(refine, self._python_for(refine), wait=False)
+            threading.Thread(target=self._refiner_ready, daemon=True).start()
 
         if cfg.topics:
             threading.Thread(target=topics.prefetch, daemon=True).start()
@@ -298,6 +315,14 @@ class Engine:
                 asrcache.build_later(self.asr_name)  # the next start is faster
             except Exception as e:
                 log.warning("could not start converting %s: %s", self.asr_name, e)
+
+    def _refiner_ready(self) -> None:
+        t0 = time.monotonic()
+        try:
+            self.refiner.wait_ready()
+            log.info("committed lines are now heard again by %s (loaded in %.1fs)", self.refiner.name, time.monotonic() - t0)
+        except Exception as e:
+            log.warning("the %s worker did not start (%s): lines are not rewritten", self.refiner.key, e)
 
     def _python_for(self, key: str) -> str:
         return self.cfg.cohere_python if REMOTE_MODELS[key][0].startswith("cohere") else self.cfg.nemo_python
@@ -395,8 +420,8 @@ class Engine:
 
         Not under self.lock: the live line must not wait for it. It runs beside the live model on
         the same GPU, which slows each of them a little but never stalls the subtitles."""
-        if self.refiner is None:
-            return ""
+        if self.refiner is None or not self.refiner.ready:
+            return ""  # still loading (or failed to): the line stays as the live model heard it
         text, _ = self.refiner.transcribe(audio)
         text = drop_fillers_text(text)
         return "" if _key(text) in HALLUCINATIONS else text

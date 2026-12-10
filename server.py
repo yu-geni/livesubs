@@ -146,11 +146,11 @@ def main() -> None:
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     p.add_argument("--asr-model", "--asr", default="",
-                   help="speech model: a faster-whisper model (default: distil-large-v3.5 on GPU, distil-small.en on CPU)"
-                   f" or one that runs in a worker process: {', '.join(REMOTE_MODELS)}")
-    p.add_argument("--refine", default="", choices=["", *REMOTE_MODELS], metavar="MODEL",
-                   help="hear each committed line again with this more accurate model and rewrite it on screen"
-                   " (e.g. cohere; off by default)")
+                   help=f"speech model for the live line: one that runs in a worker process ({', '.join(REMOTE_MODELS)})"
+                   " or a faster-whisper model such as distil-large-v3.5 (default: parakeet-tdt on GPU, distil-small.en on CPU)")
+    p.add_argument("--refine", default="auto", choices=["auto", "off", *REMOTE_MODELS], metavar="MODEL",
+                   help="hear each committed line again with this more accurate model and rewrite it on screen;"
+                   " loaded in the background after the start (default: cohere on GPU; off = never)")
     p.add_argument("--nemo-python", default="", metavar="PATH", help="Python of an environment with NeMo for the parakeet models (default: uv makes one)")
     p.add_argument("--cohere-python", default="", metavar="PATH", help="Python of an environment with transformers for Cohere Transcribe (default: uv makes one)")
     p.add_argument("--compute-type", default="", help="CTranslate2 compute type (default: int8_float16 on GPU, int8 on CPU)")
@@ -183,7 +183,7 @@ def main() -> None:
             interim=not args.no_interim,
             open_pause_s=args.open_pause,
             topics=not args.no_topics,
-            refine_model=args.refine,
+            refine_model="" if args.refine == "off" else args.refine,
             nemo_python=args.nemo_python,
             cohere_python=args.cohere_python,
         )

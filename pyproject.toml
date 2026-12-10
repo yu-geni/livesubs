@@ -1,7 +1,7 @@
 [project]
 name = "livesubs"
 version = "0.1.0"
-description = "Local real-time English speech -> Japanese subtitles (faster-whisper + PLaMo 3 Translate)"
+description = "Local real-time English speech -> Japanese subtitles (Parakeet + Cohere Transcribe + PLaMo 3 Translate)"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
