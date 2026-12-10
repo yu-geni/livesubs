@@ -56,11 +56,17 @@ ABBREV_INITIAL = re.compile(r"^[a-z]\.$")  # an initial, as in "J. R. R. Tolkien
 # music, and a real bare "thank you" is no loss on a subtitle.
 HALLUCINATIONS = {"thankyou", "thanks", "thankyousomuch", "thankyouverymuch", "thanksforwatching", "thankyouforwatching", "bye", "byebye"}
 ECHO_S = 8.0  # a line of up to three words is not shown again within this many seconds
-# A short piece that continues the line before it is joined to that line instead of becoming
-# one of its own ("I don't remember." | "this." -> "I don't remember this."), if it comes
-# within this many seconds and the two together stay under MERGE_MAX characters.
-MERGE_S = 6.0
+# A short piece that continues an unfinished line is joined to that line instead of becoming one
+# of its own ("I love when I sometimes like have sassy" | "Gestures."), if its speech starts
+# within MERGE_GAP seconds of the end of that line's speech and the two stay under MERGE_MAX
+# characters. Measured on the audio, not on when the lines were shown: a scrap of a song and
+# the talk four seconds after it were joined when the time on screen was used.
+MERGE_GAP = 2.5
 MERGE_MAX = 220
+# Words that turn a sentence around. A rewrite that adds or drops one is not taken unless it
+# only adds words the live model missed at the start: "I don't know." came back as "I know."
+# where music started under the end of the line.
+NEGATIONS = {"not", "no", "never", "nothing", "nobody", "none", "cannot"}
 REFINE_BACKLOG = 4  # committed lines waiting to be heard again; older ones are skipped beyond this
 # Translation models: --mt key -> (Hugging Face repo, GGUF file with {q} for the quantization,
 # how it is asked). PLaMo 3 Translate (PFN) is asked in its own PFML3 format, not by chat messages.
@@ -436,6 +442,7 @@ class Engine:
         # The slang table was made for LFM2. PLaMo knows the slang itself, and the rewording
         # only makes it stiffer ("gifted subs" -> "gift subscriptions" -> ギフト購読5回分).
         source = plain_english(text) if self._mt_style == "lfm" else text
+        source = collapse_repeats(source)
         with self.lock:
             ja, cut = self._mt(source, 1.05)
             if cut:
@@ -530,6 +537,16 @@ def drop_fillers_text(text: str) -> str:
     return "".join(t.word for t in drop_fillers([_Tok(" " + t) for t in text.split()])).strip()
 
 
+REPEAT_OK = {"that", "had", "is", "do", "very", "so", "no", "bye", "ha", "go"}  # doubled on purpose ("that that", "very very")
+REPEAT = re.compile(r"\b([A-Za-z']+)(?:[,.]?\s+\1\b)+", re.IGNORECASE)
+
+
+def collapse_repeats(text: str) -> str:
+    """A stutter said once, for the translator: "I I play" came out as "I 時々ビデオゲームを", and
+    "James James Blunt" as ジェームズ・ジェームズ・ブラント. The line on screen keeps what was said."""
+    return REPEAT.sub(lambda m: m.group(0) if m.group(1).lower() in REPEAT_OK else m.group(1), text)
+
+
 def _text(words) -> str:
     return "".join(w.word for w in words).strip()
 
@@ -542,13 +559,23 @@ def _key(en: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", en.lower())
 
 
+def _negations(text: str) -> int:
+    return sum(1 for t in text.lower().split() if _bare(t) in NEGATIONS or _bare(t).endswith("n't"))
+
+
 def _plausible(en: str, text: str) -> bool:
     """Is the refining model's text a rewrite of the same stretch, not something else it heard?
 
-    It hears the line's audio only, edges included, so it can pick up a word of the next line
-    or hallucinate over music. A rewrite that differs wildly in length is not taken."""
+    It hears the line's audio only, edges included, so it can pick up a word of the next line,
+    lose one under music, or hallucinate over it. A rewrite that differs wildly in length, shares
+    few of the words, or turns the sentence around (see NEGATIONS) is not taken."""
     a, b = len(en.split()), len(text.split())
-    return b <= max(2 * a, a + 4) and (b >= a / 2 or a <= 3)
+    if not (b <= max(2 * a, a + 4) and (b >= a / 2 or a <= 3)):
+        return False
+    if _negations(en) != _negations(text) and _key(en) not in _key(text):
+        return False  # "I haven't heard it" for "Heard it" is taken; "I know" for "I don't know" is not
+    wa, wb = {_bare(t) for t in en.split()} - {""}, {_bare(t) for t in text.split()} - {""}
+    return a < 3 or len(wa & wb) >= 0.4 * min(len(wa), len(wb))
 
 
 def _ends_with(word: str, marks: tuple[str, ...]) -> bool:
@@ -619,7 +646,8 @@ class Session:
         self._vad_start: int | None = None  # where the speech in the buffer begins
         self._vad_end: int | None = None  # ...and where it last stopped
         self._vad_open = False  # the last span was still going on at the end of the audio
-        self._last_final: tuple[int, str, np.ndarray | None, float] | None = None  # (id, en, audio, when) of the line before
+        self._last_final: tuple[int, str, np.ndarray | None, float] | None = None  # (id, en, audio, speech end) of the line before
+        self._noise_since = False  # music or wordless sound came after that line: nothing is joined across it
 
     def feed(self, pcm: bytes) -> None:
         if len(pcm) % 2:
@@ -800,7 +828,7 @@ class Session:
                 cut = dur - KEEP / SR
             else:  # speech goes on, but Whisper has not put the newest sounds into words yet: keep them
                 cut = min(done[-1].end, dur - KEEP / SR)
-            self._finalize(_text(done), None, t_end - (dur - done[-1].end), self._audio_upto(int(cut * SR)))
+            self._finalize(_text(done), None, t_end - (dur - done[-1].end), self._audio_upto(int(cut * SR)), t_end - (dur - done[0].start))
             self._drop_front(int(cut * SR))
             for w in rest:
                 w.start, w.end = w.start - cut, w.end - cut
@@ -808,12 +836,14 @@ class Session:
         elif paused:
             # Speech-like sound that Whisper found no words in.
             self._stats["no_words"] += 1
+            self._noise_since = True
             self._flush_interim(t_end)
             self._drop_front(n - KEEP)
         elif dur > 1.5 * self.cfg.max_s:
             # Nothing has been committable for a long time (music or noise the VAD takes for
             # speech). Let the old audio go, or every pass re-decodes an ever longer buffer.
             self._stats["music_s"] += (n - int(2 * self.cfg.stable_s * SR)) / SR
+            self._noise_since = True
             self._drop_front(n - int(2 * self.cfg.stable_s * SR))
             words = []
             self._drop_interim()  # the audio it was heard in is gone; it must not become a line later
@@ -951,30 +981,31 @@ class Session:
             return None
         return self.buf[: max(0, n)].copy()
 
-    @staticmethod
-    def _continues(prev, en: str) -> bool:
+    def _continues(self, prev, en: str, t_start: float) -> bool:
         """Does this short line carry on the one before it?
 
-        The line before was closed by a pause (music, a breath) or cut for length while the
-        speaker was mid-phrase, so on its own each half translates to something odd: 覚えていません。
-        and これ。 for "I don't remember | this", or ジェスチャー。 alone for "...sassy | gestures."
+        The line before was closed by a breath or cut for length while the speaker was
+        mid-phrase, so on its own each half translates to something odd (ジェスチャー。 alone for
+        "...have sassy | gestures."). Only a line that did not finish is continued: a finished one
+        followed by a lower-case scrap was more often lyrics ("I don't know." + "to stay").
         """
-        if prev is None or time.monotonic() - prev[3] > MERGE_S:
+        if prev is None or self._noise_since or t_start - prev[3] > MERGE_GAP:
             return False
         pen = prev[1]
         if not pen or len(pen) + len(en) > MERGE_MAX:
             return False
-        n = len(en.split())
-        if not _ends_with(pen.split()[-1], SENT_END):
-            return n <= 6  # the line before never finished
-        return pen.endswith(".") and en[:1].islower() and n <= 3  # "remember." + "this."
+        return not _ends_with(pen.split()[-1], SENT_END) and len(en.split()) <= 6
 
-    def _finalize(self, en: str, ja: str | None, t_speech_end: float, audio: np.ndarray | None = None) -> None:
+    def _finalize(self, en: str, ja: str | None, t_speech_end: float, audio: np.ndarray | None = None,
+                  t_speech_start: float | None = None) -> None:
         with self._rlock:
             prev = self._last_final
-        if self._continues(prev, en):
-            self._merge(prev, en, audio)
+        if t_speech_start is None:  # a line from the screen state: its words' times are gone
+            t_speech_start = t_speech_end - 0.3 * len(en.split())
+        if self._continues(prev, en, t_speech_start):
+            self._merge(prev, en, audio, t_speech_end)
             return
+        self._noise_since = False
         if ja is None:
             ja = self.engine.translate(en)
         if self._noise(en, ja):
@@ -986,7 +1017,7 @@ class Session:
         line = self.seg_id
         with self._rlock:
             self.emit({"type": "final", "id": line, "en": en, "ja": ja, "lag_ms": lag})
-            self._last_final = (line, en, audio, time.monotonic())
+            self._last_final = (line, en, audio, t_speech_end)
             ver = self._bump(line)
         self._refine_later(line, ver, en, audio)
         self._stats["lines"] += 1
@@ -1006,7 +1037,7 @@ class Session:
             del self._ver[min(self._ver)]
         return ver
 
-    def _merge(self, prev, en: str, audio: np.ndarray | None) -> None:
+    def _merge(self, prev, en: str, audio: np.ndarray | None, t_speech_end: float) -> None:
         """Join a continuing piece onto the line before: that line is sent again under its own id."""
         self._drop_interim()  # the piece was showing as the next line; that id stays free
         line = prev[0]
@@ -1018,19 +1049,17 @@ class Session:
                 lf = None
             else:
                 _, pen, paudio, _ = lf  # the line as it is now: the refining model may have rewritten it
-                if pen.endswith(".") and en[:1].islower():
-                    pen = pen[:-1]
                 merged = f"{pen} {en}"
                 ja = self.engine.translate(merged)
                 both = None if paudio is None or audio is None else np.concatenate([paudio, audio])
                 self.emit({"type": "final", "id": line, "en": merged, "ja": ja, "lag_ms": -1, "revised": True})
-                self._last_final = (line, merged, both, time.monotonic())
+                self._last_final = (line, merged, both, t_speech_end)
                 ver = self._bump(line)
         if lf is None:  # the line before belongs to a stream that was left: this one stands alone
             self._interim = None
             with self._rlock:
                 self._last_final = None
-            self._finalize(en, None, time.monotonic(), audio)
+            self._finalize(en, None, t_speech_end, audio)
             return
         self._stats["merged"] += 1
         self._said = (_key(merged), time.monotonic())

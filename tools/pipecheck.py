@@ -369,33 +369,32 @@ def check_forced_cut() -> None:
 
 
 def check_merge() -> None:
-    """A short piece that carries on the line before is joined to it under that line's id."""
+    """A short piece that carries on an unfinished line is joined to it under that line's id."""
     eng = StubEngine(Config())
     s, out = session(eng)
-    s.seg_id = 6
-    s._last_final = (5, "I don't remember.", None, time.monotonic())
-    s._finalize("this.", None, time.monotonic())
-    fin = [ev for ev in out if ev["type"] == "final"]
-    check("a lower-case scrap joins the line before", fin and fin[-1]["id"] == 5 and fin[-1]["en"] == "I don't remember this." and fin[-1].get("revised"), str(fin))
-    check("...and takes no new id", s.seg_id == 6, f"({s.seg_id})")
-    out.clear()
-    s._last_final = (6, "I love when I sometimes like have sassy", None, time.monotonic())
-    s.seg_id = 7
-    s._finalize("Gestures.", None, time.monotonic())
-    fin = [ev for ev in out if ev["type"] == "final"]
-    check("an unfinished line takes its ending", fin and fin[-1]["id"] == 6 and fin[-1]["en"] == "I love when I sometimes like have sassy Gestures.", str(fin))
-    out.clear()
-    s._last_final = (7, "That's all I remember.", None, time.monotonic())
-    s.seg_id = 8
-    s._finalize("When I was a kid?", None, time.monotonic())
-    fin = [ev for ev in out if ev["type"] == "final"]
-    check("a sentence of its own stays its own", fin and fin[-1]["id"] == 8 and not fin[-1].get("revised"), str(fin))
-    out.clear()
-    s._last_final = (8, "When I was a kid", None, time.monotonic() - pipeline.MERGE_S - 1)
-    s.seg_id = 9
-    s._finalize("no.", None, time.monotonic())
-    fin = [ev for ev in out if ev["type"] == "final"]
-    check("...and so does one that comes much later", fin and fin[-1]["id"] == 9, str(fin))
+    now = time.monotonic()
+
+    def line(prev, en, start, seg):
+        out.clear()
+        s._last_final, s.seg_id = prev, seg
+        s._finalize(en, None, start + 0.5, None, start)
+        return [ev for ev in out if ev["type"] == "final"]
+
+    fin = line((6, "I love when I sometimes like have sassy", None, now - 1.0), "Gestures.", now, 7)
+    check("an unfinished line takes its ending", fin and fin[-1]["id"] == 6 and fin[-1]["en"] == "I love when I sometimes like have sassy Gestures."
+          and fin[-1].get("revised"), str(fin))
+    check("...and the piece takes no new id", s.seg_id == 7, f"({s.seg_id})")
+    fin = line((7, "That's all I remember.", None, now - 0.5), "When I was a kid?", now, 8)
+    check("a sentence after a finished line stays its own", fin and fin[-1]["id"] == 8 and not fin[-1].get("revised"), str(fin))
+    fin = line((8, "I don't know.", None, now - 0.3), "to stay.", now, 9)
+    check("...even a lower-case scrap (lyrics, mostly)", fin and fin[-1]["id"] == 9, str(fin))
+    fin = line((9, "na na na I", None, now - pipeline.MERGE_GAP - 1.5), "don't remember it being like this.", now, 10)
+    check("a piece that starts long after the line ended stays its own", fin and fin[-1]["id"] == 10, str(fin))
+    s._noise_since = True
+    fin = line((10, "and then the", None, now - 0.5), "radio version.", now, 11)
+    check("...and so does one with music in between", fin and fin[-1]["id"] == 11, str(fin))
+    check("stutters are said once to the translator", pipeline.collapse_repeats("I I play, James James Blunt, that that") == "I play, James Blunt, that that",
+          pipeline.collapse_repeats("I I play, James James Blunt, that that"))
 
 
 def check_refine() -> None:
@@ -416,7 +415,7 @@ def check_refine() -> None:
     check("the line is shown at once, then rewritten", len(fin) == 2 and fin[0]["en"] == "Heard it in 20 years." and fin[1]["id"] == fin[0]["id"]
           and fin[1]["en"] == "I haven't heard it in 20 years." and fin[1]["ja"] == "<I haven't heard it in 20 years.>" and fin[1].get("revised"), str(fin))
     out.clear()
-    eng.refiner = lambda a: (time.sleep(0.2), "Something else entirely here.")[1]
+    eng.refiner = lambda a: (time.sleep(0.2), "That's how it works")[1]
     s._finalize("That's how this works", None, time.monotonic(), audio)
     time.sleep(0.05)
     s._finalize("okay.", None, time.monotonic(), audio)  # joins the line while its rewrite is under way
@@ -432,6 +431,16 @@ def check_refine() -> None:
     time.sleep(0.3)
     fin = [ev for ev in out if ev["type"] == "final"]
     check("a rewrite that is far longer than the line is not taken", len(fin) == 1, str(fin))
+    out.clear()
+    eng.refiner = lambda a: "I know."
+    s.seg_id += 5
+    s._last_final = None
+    s._finalize("I don't know.", None, time.monotonic(), audio)
+    time.sleep(0.3)
+    fin = [ev for ev in out if ev["type"] == "final"]
+    check("a rewrite that drops a \"not\" is not taken", len(fin) == 1, str(fin))
+    check("...but one that adds what the live model missed at the start is",
+          pipeline._plausible("Heard it in 20 years.", "I haven't heard it in 20 years."))
     plain = StubEngine(Config())
     s2, out2 = session(plain)
     check("without a refining model no audio is kept", s2._audio_upto(SR) is None)
