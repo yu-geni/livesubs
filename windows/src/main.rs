@@ -11,6 +11,7 @@ mod core;
 mod install;
 mod mainwin;
 mod model;
+mod relocate;
 mod samples;
 mod selftest;
 mod view;

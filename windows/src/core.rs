@@ -126,6 +126,8 @@ pub struct Settings {
     pub click_through: bool, pub left: f64, pub top: f64, pub width: f64, pub height: f64, pub seen_subtitle: bool,
     pub always_on_top: bool, pub overlay_mode: bool, pub main_left: f64, pub main_top: f64, pub main_width: f64,
     pub main_height: f64, pub topics: bool, pub save_history: bool, pub capture_app: String,
+    /// Where the history files go; empty for the default, Documents\ライブ字幕.
+    pub history_dir: String,
     /// The normal window's sidebar: its width (pixels at 100% scaling) and whether its 設定 panel is open.
     pub side_width: f64, pub settings_open: bool,
 }
@@ -136,7 +138,7 @@ impl Default for Settings {
             ja_size: 34, en_size: 16, show_english: false, show_japanese: true, bg_percent: 55, click_through: false,
             left: f64::NAN, top: f64::NAN, width: 900.0, height: 170.0, seen_subtitle: false, always_on_top: false,
             overlay_mode: false, main_left: f64::NAN, main_top: f64::NAN, main_width: 1100.0, main_height: 700.0,
-            topics: true, save_history: true, capture_app: String::new(),
+            topics: true, save_history: true, capture_app: String::new(), history_dir: String::new(),
             side_width: 380.0, settings_open: true,
         }
     }
@@ -180,6 +182,7 @@ impl Settings {
         s.topics = flag("topics", s.topics);
         s.save_history = flag("savehistory", s.save_history);
         s.capture_app = kv.get("captureapp").cloned().unwrap_or_default();
+        s.history_dir = kv.get("historydir").cloned().unwrap_or_default();
         s.side_width = dbl("sidewidth", s.side_width);
         s.settings_open = flag("settingsopen", s.settings_open);
         if !(200.0..=3000.0).contains(&s.side_width) { s.side_width = 380.0; }
@@ -199,11 +202,11 @@ impl Settings {
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         let b = |v: bool| if v { "1" } else { "0" };
         let text = format!(
-            "\u{feff}jaSize={}\r\nenSize={}\r\nshowEnglish={}\r\nshowJapanese={}\r\nbgPercent={}\r\nclickThrough={}\r\nleft={}\r\ntop={}\r\nwidth={}\r\nheight={}\r\nseenSubtitle={}\r\nalwaysOnTop={}\r\noverlayMode={}\r\nmainLeft={}\r\nmainTop={}\r\nmainWidth={}\r\nmainHeight={}\r\ntopics={}\r\nsaveHistory={}\r\ncaptureApp={}\r\nsideWidth={}\r\nsettingsOpen={}\r\n",
+            "\u{feff}jaSize={}\r\nenSize={}\r\nshowEnglish={}\r\nshowJapanese={}\r\nbgPercent={}\r\nclickThrough={}\r\nleft={}\r\ntop={}\r\nwidth={}\r\nheight={}\r\nseenSubtitle={}\r\nalwaysOnTop={}\r\noverlayMode={}\r\nmainLeft={}\r\nmainTop={}\r\nmainWidth={}\r\nmainHeight={}\r\ntopics={}\r\nsaveHistory={}\r\ncaptureApp={}\r\nsideWidth={}\r\nsettingsOpen={}\r\nhistoryDir={}\r\n",
             self.ja_size, self.en_size, b(self.show_english), b(self.show_japanese), self.bg_percent, b(self.click_through),
             num(self.left), num(self.top), num(self.width), num(self.height), b(self.seen_subtitle), b(self.always_on_top),
             b(self.overlay_mode), num(self.main_left), num(self.main_top), num(self.main_width), num(self.main_height),
-            b(self.topics), b(self.save_history), self.capture_app, num(self.side_width), b(self.settings_open));
+            b(self.topics), b(self.save_history), self.capture_app, num(self.side_width), b(self.settings_open), self.history_dir);
         let tmp = path.with_extension("ini.new");
         match fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path)) {
             Ok(()) => Ok(()),
@@ -216,13 +219,24 @@ impl Settings {
     pub fn set_text_mode(&mut self, m: usize) { self.show_japanese = m != 2; self.show_english = m != 0; }
 }
 
-/// Every confirmed subtitle is appended to a text file in Documents\ライブ字幕, one file per start
-/// (and per stream the user switches to).
+/// Every confirmed subtitle is appended to a text file in Documents\ライブ字幕 (or the folder the
+/// user picked), one file per start (and per stream the user switches to).
 pub mod history {
     use super::*;
     static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+    /// The folder the user picked; None for the default one.
+    static CHOSEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    /// From the settings at start: an empty text is the default folder.
+    pub fn set_folder(dir: &str) {
+        *CHOSEN.lock().unwrap() = (!dir.trim().is_empty()).then(|| PathBuf::from(dir.trim()));
+    }
 
     pub fn folder() -> PathBuf {
+        CHOSEN.lock().unwrap().clone().unwrap_or_else(default_folder)
+    }
+
+    pub fn default_folder() -> PathBuf {
         let docs = unsafe {
             SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok().map(|p| {
                 let s = p.to_string().unwrap_or_default();
@@ -274,12 +288,37 @@ pub mod history {
         if file.is_none() { *file = Some(path.to_path_buf()); }
     }
 
+    /// The files go to `to` from now on, and the ones already in the old folder go there too,
+    /// the one being written included (its next line follows it). Returns what was moved and the
+    /// text for the settings (empty when `to` is the default folder).
+    pub fn move_to(to: &Path) -> std::io::Result<(crate::relocate::Moved, String)> {
+        let mut file = FILE.lock().unwrap();
+        let from = folder();
+        let moved = crate::relocate::move_all(&from, to)?;
+        let mut read = READ.lock().unwrap();
+        for (old, new) in &moved.done {
+            if file.as_ref() == Some(old) { *file = Some(new.clone()); }
+            for r in read.iter_mut() { if r == old { *r = new.clone(); } }
+        }
+        let text = if crate::relocate::same_dir(to, &default_folder()) { String::new() } else { to.to_string_lossy().to_string() };
+        set_folder(&text);
+        log(&format!("history folder: {} -> {}; moved {} file(s), {} failed", from.display(), to.display(), moved.done.len(), moved.failed.len()));
+        for (p, e) in &moved.failed { log(&format!("history move failed: {}: {e}", p.display())); }
+        Ok((moved, text))
+    }
+
     fn append(text: &str) {
         let mut file = FILE.lock().unwrap();
         let fresh = file.is_none();
         if fresh {
-            let dir = folder();
-            let _ = fs::create_dir_all(&dir);
+            let mut dir = folder();
+            // the folder picked can be gone (a drive taken out): the lines go to the default one
+            // rather than nowhere
+            if let Err(e) = fs::create_dir_all(&dir) {
+                log(&format!("history folder {} unusable ({e}); writing to the default one", dir.display()));
+                dir = default_folder();
+                let _ = fs::create_dir_all(&dir);
+            }
             // A new stream started within the same second as the last one gets a file of its
             // own: the name takes a number rather than appending to (and putting a BOM into) that one.
             let stamp = now().stamp;
