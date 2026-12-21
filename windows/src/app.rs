@@ -100,7 +100,7 @@ impl Shared {
 #[derive(Clone, PartialEq)]
 pub enum Cmd { Pause, Source(String), JaSize(i32), EnSize(i32), Mode(usize), Bg(i32), ClickThrough, Topics, SaveHistory,
                OpenHistory, OpenExtension, NewStream, ResetPosition, AlwaysOnTop, ShowMain, ShowOverlay, Quit,
-               FoldSettings, SideWidth(i32), Restore }
+               FoldSettings, SideWidth(i32), Restore, ChooseHistory }
 
 struct App {
     hwnd: HWND,
@@ -148,6 +148,27 @@ fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 fn wide(s: &str) -> HSTRING { HSTRING::from(s) }
+
+/// The system's folder picker, opened on `start`. None when the user closes it.
+unsafe fn pick_folder(owner: HWND, start: &std::path::Path) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+    let opts = dlg.GetOptions().unwrap_or_default();
+    let _ = dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    let _ = dlg.SetTitle(&wide("履歴の保存先を選ぶ"));
+    // the current folder, or the nearest one above it that is there
+    if let Some(dir) = start.ancestors().find(|d| d.is_dir()) {
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&wide(&dir.to_string_lossy()), None) {
+            let _ = dlg.SetFolder(&item);
+        }
+    }
+    dlg.Show(owner).ok()?;
+    let item = dlg.GetResult().ok()?;
+    let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let path = name.to_string().ok();
+    CoTaskMemFree(Some(name.0 as *const _));
+    path.map(std::path::PathBuf::from)
+}
 
 impl App {
     /// The engine could not keep up a moment ago and let some of the sound go (see "behind").
@@ -563,6 +584,7 @@ impl App {
         item(menu, "目次を作る", Some(self.s.topics), Cmd::Topics);
         item(menu, "履歴をファイルに保存", Some(self.s.save_history), Cmd::SaveHistory);
         item(menu, "保存先を開く", None, Cmd::OpenHistory);
+        item(menu, "保存先を変更…", None, Cmd::ChooseHistory);
         sep(menu);
         item(menu, "配信を切り替え（字幕をクリア）", None, Cmd::NewStream);
         item(menu, "位置をリセット", None, Cmd::ResetPosition);
@@ -618,6 +640,10 @@ impl App {
                 let dir = history::folder();
                 let _ = std::fs::create_dir_all(&dir);
                 ShellExecuteW(None, w!("open"), &wide(&dir.to_string_lossy()), None, None, SW_SHOWNORMAL);
+            }
+            Cmd::ChooseHistory => {
+                if !self.choose_history() { return; }
+                if let Some(m) = &mut self.main { m.key_dirty(); }
             }
             Cmd::NewStream => {
                 self.model.clear();
@@ -797,6 +823,23 @@ impl App {
             self.main.as_ref().unwrap().spot("常に最前面", 0.5).is_some()
         });
         check!("保存先を開く", what!("保存先を開く") == Some(Cmd::OpenHistory));
+        check!("保存先を変更", what!("保存先を変更") == Some(Cmd::ChooseHistory));
+        check!("the history files move to a new folder", {
+            let base = std::env::temp_dir().join("livesubs-selftest-move");
+            let _ = std::fs::remove_dir_all(&base);
+            let (a, b) = (base.join("a"), base.join("b"));
+            let _ = std::fs::create_dir_all(&a);
+            let _ = std::fs::create_dir_all(&b);
+            for f in ["1.txt", "2.txt", "keep.png"] { let _ = std::fs::write(a.join(f), f); }
+            let _ = std::fs::write(b.join("1.txt"), "there before");
+            let moved = crate::relocate::move_all(&a, &b);
+            let ok = moved.map(|m| m.done.len() == 2 && m.failed.is_empty()).unwrap_or(false)
+                && std::fs::read_to_string(b.join("1.txt")).unwrap_or_default() == "there before"
+                && std::fs::read_to_string(b.join("1-2.txt")).unwrap_or_default() == "1.txt"
+                && b.join("2.txt").exists() && !a.join("1.txt").exists() && a.join("keep.png").exists();
+            let _ = std::fs::remove_dir_all(&base);
+            ok
+        });
         check!("the Chrome note opens the extension's folder", what!("Chrome のタブを 1 つだけ選ぶには（拡張機能）") == Some(Cmd::OpenExtension));
         // the two lists: what a click opens, and what the entries of that list do
         let model = &self.model;
@@ -1089,8 +1132,8 @@ impl App {
             let saved = self.s.save_to(&good).is_ok();
             let back = Settings::load_from(&good);
             saved && !dir.join("settings.ini.new").exists()
-                && (back.ja_size, back.en_size, back.bg_percent, back.text_mode(), back.capture_app.clone())
-                   == (self.s.ja_size, self.s.en_size, self.s.bg_percent, self.s.text_mode(), self.s.capture_app.clone())
+                && (back.ja_size, back.en_size, back.bg_percent, back.text_mode(), back.capture_app.clone(), back.history_dir.clone())
+                   == (self.s.ja_size, self.s.en_size, self.s.bg_percent, self.s.text_mode(), self.s.capture_app.clone(), self.s.history_dir.clone())
         });
         let _ = std::fs::remove_dir_all(&dir);
         check!("the picture is copied to the window", {
@@ -1175,6 +1218,31 @@ impl App {
         check("the picture follows the window's size", self.view.w == 700 && self.view.h == 400);
         core::log(&format!("selftest-gui handling: {} of {n} checks passed{}", n - failed.len(),
             if failed.is_empty() { String::new() } else { format!("; FAILED: {}", failed.join(" | ")) }));
+    }
+
+    /// 保存先を変更: the user picks a folder, and the history files already saved go there with
+    /// it. False when nothing changed (the picker was closed, or the same folder was picked).
+    unsafe fn choose_history(&mut self) -> bool {
+        let from = history::folder();
+        let owner = self.main.as_ref().map(|m| m.hwnd).unwrap_or(self.hwnd);
+        let Some(to) = pick_folder(owner, &from) else { return false };
+        if crate::relocate::same_dir(&from, &to) { return false; }
+        let (title, body, icon) = match history::move_to(&to) {
+            Ok((moved, text)) => {
+                self.s.history_dir = text;
+                let mut body = format!("保存先を変更しました。\n{}\n\nこれまでの履歴 {} 件を移動しました。", to.display(), moved.done.len());
+                if !moved.failed.is_empty() {
+                    body += &format!("\n\n{} 件は移動できず、元の場所に残っています：\n{}", moved.failed.len(), from.display());
+                    for (p, _) in moved.failed.iter().take(5) {
+                        body += &format!("\n・{}", p.file_name().unwrap_or_default().to_string_lossy());
+                    }
+                }
+                ("保存先を変更", body, if moved.failed.is_empty() { MB_ICONINFORMATION } else { MB_ICONWARNING })
+            }
+            Err(e) => ("保存先を変更できません", format!("このフォルダには保存できません。\n{}\n\n{e}", to.display()), MB_ICONWARNING),
+        };
+        MessageBoxW(owner, &wide(&body), &wide(title), MB_OK | icon);
+        true
     }
 
     /// The newest history file not yet on show goes in above the transcript (after a crash, or
@@ -1687,6 +1755,7 @@ pub unsafe fn run(test: Option<Test>) -> Result<()> {
     }
     let cfg = AppConfig::load();
     let mut s = if test.is_some() { Settings::default() } else { Settings::load() };
+    history::set_folder(&s.history_dir);
     let sys_scale = GetDpiForSystem() as f64 / 96.0;
     if let Some(t) = &test {
         let at = if t.on_screen && !t.main { 60.0 } else { -30000.0 / sys_scale };

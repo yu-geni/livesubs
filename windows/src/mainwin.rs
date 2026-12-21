@@ -13,7 +13,7 @@ use windows::{
     },
 };
 
-use crate::{app::Cmd, core::Settings, model::Model};
+use crate::{app::Cmd, core::{history, Settings}, model::Model};
 
 // Measures at 100% scaling, as in the C# MainWindow.
 const SIDE_MIN: f32 = 260.0; // the sidebar can be dragged wider or narrower, not below this
@@ -401,11 +401,11 @@ impl MainWin {
         let head_changed = self.build_head(st)?;
         // The status texts are not in this key: of them only the height matters here, and the
         // 遅延 changes with every sentence, which would lay the whole sidebar out again.
-        let key = format!("{}x{}/{:.3}/{}/{}/{}/{}/{}/{}{}{}{}{}{}/{}/{}/{}/{}/{}/{}",
+        let key = format!("{}x{}/{:.3}/{}/{}/{}/{}/{}/{}{}{}{}{}{}/{}/{}/{}/{}/{}/{}/{}",
             self.w, self.h, self.scale, self.side_px(), self.open as u8, s.ja_size, s.en_size, s.text_mode(), s.always_on_top as u8, s.topics as u8,
             s.save_history as u8, s.click_through as u8, self.expanded as u8, st.paused as u8, s.bg_percent,
             self.src_label, st.tab, self.head_bottom,
-            model.topics.len(), model.topics_rev);
+            model.topics.len(), model.topics_rev, s.history_dir);
         if key == self.key { return Ok(head_changed); }
 
         let sc = self.scale;
@@ -534,23 +534,23 @@ impl MainWin {
         check!("目次を作る", s.topics, Cmd::Topics);
         check!("履歴をファイルに保存", s.save_history, Cmd::SaveHistory);
         {
-            let (l, hh) = self.lay("保存先を開く", false, 12.0, w)?;
-            let bw = MainWin::text_w(&l) + px(20.0);
-            id += 1;
-            rows.push(Row { id, y, h: hh + px(12.0), x: lx, w: bw, text: "保存先を開く".into(), lay: Some(l), kind: Kind::Btn(Cmd::OpenHistory) });
-            // beside it: the last run's subtitles back above the transcript (one file further
-            // back with every press)
-            let (l2, _) = self.lay(RESTORE, false, 12.0, w)?;
-            let bw2 = MainWin::text_w(&l2) + px(20.0);
-            let x2 = lx + bw + px(8.0);
-            id += 1;
-            if x2 + bw2 <= lx + w {
-                rows.push(Row { id, y, h: hh + px(12.0), x: x2, w: bw2, text: RESTORE.into(), lay: Some(l2), kind: Kind::Btn(Cmd::Restore) });
-            } else {
-                y += hh + px(12.0) + px(6.0);
-                rows.push(Row { id, y, h: hh + px(12.0), x: lx, w: bw2, text: RESTORE.into(), lay: Some(l2), kind: Kind::Btn(Cmd::Restore) });
+            // where the files go, then the buttons for it in a row, wrapping when the sidebar is
+            // narrow: open the folder, pick another one (the files already there go with it), and
+            // the last run's subtitles back above the transcript (one file further back with every press)
+            let dir = history::folder().to_string_lossy().to_string();
+            cap!(&format!("保存先：{dir}"), 11.0, DIM, 4.0);
+            let mut x = lx;
+            let mut row_h = 0.0f32;
+            for (text, cmd) in [("保存先を開く", Cmd::OpenHistory), ("保存先を変更", Cmd::ChooseHistory), (RESTORE, Cmd::Restore)] {
+                let (l, hh) = self.lay(text, false, 12.0, w)?;
+                let (bw, bh) = (MainWin::text_w(&l) + px(20.0), hh + px(12.0));
+                if x > lx && x + bw > lx + w { y += row_h + px(6.0); x = lx; }
+                id += 1;
+                rows.push(Row { id, y, h: bh, x, w: bw, text: text.into(), lay: Some(l), kind: Kind::Btn(cmd) });
+                x += bw + px(8.0);
+                row_h = row_h.max(bh);
             }
-            y += hh + px(12.0) + px(8.0);
+            y += row_h + px(8.0);
         }
         cap!("音声の取得元", 11.0, DIM, 2.0);
         let src = if self.src_label.is_empty() { "PC の音すべて".to_string() } else { self.src_label.clone() };
